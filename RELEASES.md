@@ -49,7 +49,7 @@ parse with `preserveWhitespace: true` and are not affected.
   ids follow document order and are contiguous, and the decision for a whitespace node is known
   only at the end tag of its parent. A seekable stream is read again from its start position; a
   `TextReader` or a forward-only stream is buffered once. On a 15.5 MB document, `Parse(Stream)`
-  takes 1075–1238 ms (2.6.1: 843–929 ms). `preserveWhitespace: true` reads the input one time.
+  takes longer than in 2.6.1. `preserveWhitespace: true` reads the input one time.
 
 ## 2.6.1 — 2026-11-18
 
@@ -121,7 +121,7 @@ character each (the messages keep their wording).
   once more (`SchemaPatternGuard.CompileWithCharacterLengths`). The facets of a list type (a
   number of items) and of a binary type (a number of octets) are not touched. A diagnostic
   keeps the message and the rule of the facet (`cvc-maxLength-valid`), not those of the pattern.
-  A schema with such facets takes about twice as long to compile; a compiled schema is cached.
+  A schema with such facets takes longer to compile; a compiled schema is cached.
 
 ## 2.4.0 — 2026-10-09
 
@@ -640,7 +640,7 @@ so the box happens exactly once at type init and all subsequent reads return
 the same reference.
 
 Surfaced while profiling PhoenixmlDb.Xslt streaming-identity (1M items): the
-two `ImmutableArray<>` boxes accounted for ~20% of remaining streaming
+two `ImmutableArray<>` boxes accounted for a large share of remaining streaming
 allocation after the per-element pool work. No behavior change; existing
 callers continue to work because the type and value of the static remain
 `IReadOnlyList<NodeId>` / `IReadOnlyList<NamespaceBinding>`.
