@@ -140,6 +140,20 @@ public class StoreDocumentOrderTests
         nodes.Select(n => n.Id.Value).Should().Equal(1UL, 2UL, 3UL, 4UL);
     }
 
+    // Parent is held as a value and a flag (so the node keeps its size); it reads back as it was set.
+    [Fact]
+    public void Parent_reads_back_as_it_was_set()
+    {
+        var node = Node(5, 1, store: null);
+        node.Parent.Should().BeNull();
+        node.Parent = new NodeId(0);
+        node.Parent.Should().Be(new NodeId(0));
+        node.Parent = new NodeId(ulong.MaxValue);
+        node.Parent.Should().Be(new NodeId(ulong.MaxValue));
+        node.Parent = null;
+        node.Parent.Should().BeNull();
+    }
+
     [Fact]
     public void The_same_node_is_at_the_same_position()
     {

@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using PhoenixmlDb.Core;
 
@@ -142,7 +143,20 @@ public abstract class XdmNode
     /// is assigned after the child node is created.
     /// </para>
     /// </remarks>
-    public NodeId? Parent { get; set; }
+    public NodeId? Parent
+    {
+        get => _hasParent ? new NodeId(_parent) : null;
+        set
+        {
+            _parent = value?.Value ?? 0;
+            _hasParent = value.HasValue;
+        }
+    }
+
+    // Parent, held as a value and a flag rather than a NodeId? (16 bytes with its padding), so
+    // _storeKeepsOrder takes no room of its own: a node is no larger than before it.
+    private ulong _parent;
+    private bool _hasParent;
 
     /// <summary>
     /// The string value of this node, as defined by the XDM <c>dm:string-value</c> accessor.
@@ -298,6 +312,11 @@ public abstract class XdmNode
 
     private IXdmNodeStore? _store;
 
+    // The store gives an order of its own (IXdmDocumentOrder); set with the store, once.
+    // CompareDocumentOrder reads it for every comparison: a type check of the store there scanned
+    // the store type's interfaces each time, and made comparisons slower for every store.
+    private bool _storeKeepsOrder;
+
     /// <summary>
     /// The store that holds this node, or <c>null</c> when no store has attached it.
     /// </summary>
@@ -334,7 +353,9 @@ public abstract class XdmNode
     {
         ArgumentNullException.ThrowIfNull(store);
         var previous = Interlocked.CompareExchange(ref _store, store, null);
-        if (previous != null && !ReferenceEquals(previous, store))
+        if (previous == null)
+            Volatile.Write(ref _storeKeepsOrder, store is IXdmDocumentOrder);
+        else if (!ReferenceEquals(previous, store))
             throw new InvalidOperationException(
                 $"Node {Id} is already attached to another node store ({previous.GetType().Name}); "
                 + $"it cannot also be attached to {store.GetType().Name}. Copy the node into that store instead.");
@@ -391,8 +412,8 @@ public abstract class XdmNode
         int ordinalCompare = a.TreeOrdinal.CompareTo(b.TreeOrdinal);
         if (ordinalCompare != 0)
             return ordinalCompare;
-        if (a.Store is IXdmDocumentOrder order && ReferenceEquals(order, b.Store)
-            && order.TryCompareDocumentOrder(a, b, out var result))
+        if (a._storeKeepsOrder && a._store is { } store && ReferenceEquals(store, b._store)
+            && Unsafe.As<IXdmDocumentOrder>(store).TryCompareDocumentOrder(a, b, out var result))
             return result;
         return a.Id.CompareTo(b.Id);
     }
