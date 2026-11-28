@@ -70,7 +70,8 @@ public abstract class XdmNode
     /// <c>XdmDocumentStore</c>; nodes drawn from two independently-parsed stores can collide on
     /// <see cref="NodeId"/>. Document order is therefore defined as the pair
     /// <c>(TreeOrdinal, Id)</c>: <see cref="TreeOrdinal"/> groups nodes by their originating tree
-    /// with a store-global counter, and <see cref="Id"/> orders nodes within a tree.
+    /// with a store-global counter, and <see cref="Id"/> orders nodes within a tree that no update
+    /// changed (the store orders a changed tree: <see cref="IXdmDocumentOrder"/>).
     /// </para>
     /// <para>
     /// The default is <c>0</c> so that nodes constructed without a store (unit tests, ad-hoc
@@ -340,18 +341,27 @@ public abstract class XdmNode
     }
 
     /// <summary>
-    /// The value key that totally orders and identifies this node in XDM document order:
-    /// the pair <c>(TreeOrdinal, Id)</c>.
+    /// The value key that identifies this node: the pair <c>(TreeOrdinal, Id)</c>. It also gives
+    /// the document order of nodes whose tree no update changed.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// Use this key for document-order dedup (in place of a bare <see cref="NodeId"/> set) and
     /// for node identity (<c>is</c>), so that distinct nodes from independently-parsed stores that
     /// share a <see cref="NodeId"/> are not conflated.
+    /// </para>
+    /// <para>
+    /// Do not sort by it: after an update put new nodes into a tree, the ids of that tree do not
+    /// follow its document order (see <see cref="IXdmDocumentOrder"/>). Sort with
+    /// <see cref="CompareDocumentOrder"/>.
+    /// </para>
     /// </remarks>
     public (ulong TreeOrdinal, NodeId Id) DocumentOrderKey => (TreeOrdinal, Id);
 
     /// <summary>
-    /// Compares two nodes in XDM document order using the pair <c>(TreeOrdinal, Id)</c>.
+    /// Compares two nodes in XDM document order: by <see cref="TreeOrdinal"/>, then by the order
+    /// of their store for a tree that an update changed (<see cref="IXdmDocumentOrder"/>), else by
+    /// <see cref="Id"/>.
     /// </summary>
     /// <param name="a">The first node.</param>
     /// <param name="b">The second node.</param>
@@ -360,17 +370,31 @@ public abstract class XdmNode
     /// it follows, and zero if they occupy the same position (same tree and same node id).
     /// </returns>
     /// <remarks>
+    /// <para>
     /// This is a total order: <see cref="TreeOrdinal"/> is compared first (grouping nodes by their
-    /// originating tree via a store-global counter), then <see cref="Id"/> orders nodes within a
-    /// tree. It is the single canonical comparison for all document-order sort, union, intersect,
-    /// except, and <c>&lt;&lt;</c>/<c>&gt;&gt;</c> sites.
+    /// originating tree via a store-global counter), then the nodes within a tree. It is the single
+    /// canonical comparison for all document-order sort, union, intersect, except, and
+    /// <c>&lt;&lt;</c>/<c>&gt;&gt;</c> sites.
+    /// </para>
+    /// <para>
+    /// Within a tree, the ids decide: the parser gives them in document order. When both nodes have
+    /// the same <see cref="Store"/> and it implements <see cref="IXdmDocumentOrder"/>, the store is
+    /// asked first: an update gives new nodes new ids wherever it puts them, so the store orders the
+    /// trees that an update changed. It returns <c>false</c> for a tree that no update changed, and
+    /// the ids decide.
+    /// </para>
     /// </remarks>
     public static int CompareDocumentOrder(XdmNode a, XdmNode b)
     {
         ArgumentNullException.ThrowIfNull(a);
         ArgumentNullException.ThrowIfNull(b);
         int ordinalCompare = a.TreeOrdinal.CompareTo(b.TreeOrdinal);
-        return ordinalCompare != 0 ? ordinalCompare : a.Id.CompareTo(b.Id);
+        if (ordinalCompare != 0)
+            return ordinalCompare;
+        if (a.Store is IXdmDocumentOrder order && ReferenceEquals(order, b.Store)
+            && order.TryCompareDocumentOrder(a, b, out var result))
+            return result;
+        return a.Id.CompareTo(b.Id);
     }
 
     /// <summary>
