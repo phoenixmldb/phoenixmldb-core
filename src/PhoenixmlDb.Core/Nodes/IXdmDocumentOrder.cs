@@ -37,10 +37,12 @@ namespace PhoenixmlDb.Xdm.Nodes;
 /// </list>
 /// <para>
 /// For one tree ordinal, the answers of the store and the comparisons of ids that are used where it
-/// returns <c>false</c>, or where it is not asked, must together be one total order. It is not
-/// asked for nodes of different stores, and, when it marks its own nodes, for two nodes that are
-/// not marked: those pairs are compared by id. Return <c>false</c> for a pair only when the order of
-/// their ids is their place in that order.
+/// returns <c>false</c>, or where it is not asked, must together be one total order. Core can ask a
+/// host's store about any two of its nodes that have one tree ordinal: a node of such a store is
+/// marked to ask it when it is attached. A store is not asked for nodes of different stores, and the
+/// library's own store, which marks only the nodes whose order it gives, is not asked for two nodes
+/// that are not marked: those pairs are compared by id. Return <c>false</c> for a pair only when the
+/// order of their ids is their place in that order.
 /// </para>
 /// <para>
 /// Nodes with the same ordinal in another store are compared by id with the nodes of this store,
