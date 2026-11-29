@@ -41,11 +41,18 @@ namespace PhoenixmlDb.Xdm.Nodes;
 /// trees that an update changed and the trees that no update changed, as one total order in which
 /// each tree is one block. A store that answers for some pairs of an ordinal and returns
 /// <c>false</c> for other pairs of it gives an order that is not transitive: some pairs are in its
-/// order and the others in the order of the ids. One order that meets this rule: a node of a changed
-/// tree has the key (the id of the tree's root, the node's place in a walk of the tree), every other
-/// node of the ordinal has the key (its id, before the nodes that its tree's root id is before), and
-/// the keys are compared. For the ordinal of trees that no update changed, the store returns
+/// order and the others in the order of the ids. One order that meets this rule compares keys, by
+/// their first part and then their second: a node of a changed tree has the key (the id of the
+/// tree's root, 1 + the node's place in a walk of the tree), and every other node with that ordinal
+/// has the key (its id, 0). For the ordinal of trees that no update changed, the store returns
 /// <c>false</c>, so that those nodes keep the comparison of ids.
+/// </para>
+/// <para>
+/// The store can be asked about a node that is attached to it but that it does not hold: a
+/// namespace node, which the engine makes for the namespace axis and attaches to the store of its
+/// element, or a node that an update took out of the store. The store orders such a node by its
+/// id, as one of the "other" nodes above (the key (its id, 0)), so that it compares with the nodes
+/// of the trees that no update changed as it does by id.
 /// </para>
 /// <para>
 /// The order the store gives is the same for the same two nodes until the store changes again;
