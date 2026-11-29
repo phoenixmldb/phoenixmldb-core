@@ -36,16 +36,23 @@ namespace PhoenixmlDb.Xdm.Nodes;
 /// </description></item>
 /// </list>
 /// <para>
-/// For one tree ordinal, the store answers every pair of its nodes with that ordinal, or none. When
-/// several trees have one ordinal and the store answers for it, it answers for all of them, the
-/// trees that an update changed and the trees that no update changed, as one total order in which
-/// each tree is one block. A store that answers for some pairs of an ordinal and returns
-/// <c>false</c> for other pairs of it gives an order that is not transitive: some pairs are in its
-/// order and the others in the order of the ids. One order that meets this rule compares keys, by
-/// their first part and then their second: a node of a changed tree has the key (the id of the
-/// tree's root, 1 + the node's place in a walk of the tree), and every other node with that ordinal
-/// has the key (its id, 0). For the ordinal of trees that no update changed, the store returns
-/// <c>false</c>, so that those nodes keep the comparison of ids.
+/// For one tree ordinal, the answers of the store and the comparisons of ids that are used where it
+/// returns <c>false</c>, or where it is not asked, must together be one total order. It is not
+/// asked for nodes of different stores, and, when it marks its own nodes, for two nodes that are
+/// not marked: those pairs are compared by id. Return <c>false</c> for a pair only when the order of
+/// their ids is their place in that order. Nodes with the same ordinal in another store are
+/// compared by id with the nodes of this store, so give the nodes of this store ordinals that no
+/// other store uses.
+/// </para>
+/// <para>
+/// When several trees have one ordinal, a store that answers only for the trees that an update
+/// changed, and returns <c>false</c> for the others, usually breaks this rule: some pairs are then
+/// in its order and the others in the order of the ids, and the order is not transitive. One order
+/// that meets the rule compares keys, by their first part and then their second: a node of a
+/// changed tree has the key (the id of the tree's root, 1 + the node's place in a walk of the
+/// tree), and every other node with that ordinal has the key (its id, 0). For the ordinal of trees
+/// that no update changed, the store returns <c>false</c>, so that those nodes keep the comparison
+/// of ids.
 /// </para>
 /// <para>
 /// The store can be asked about a node that is attached to it but that it does not hold: a
