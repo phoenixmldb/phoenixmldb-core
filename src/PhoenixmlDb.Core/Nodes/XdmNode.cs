@@ -1,5 +1,4 @@
 using System;
-using System.Runtime.CompilerServices;
 using System.Threading;
 using PhoenixmlDb.Core;
 
@@ -154,7 +153,7 @@ public abstract class XdmNode
     }
 
     // Parent, held as a value and a flag rather than a NodeId? (16 bytes with its padding), so
-    // _storeKeepsOrder takes no room of its own: a node is no larger than before it.
+    // _asksStoreForOrder takes no room of its own: a node is no larger than before it.
     private ulong _parent;
     private bool _hasParent;
 
@@ -312,10 +311,12 @@ public abstract class XdmNode
 
     private IXdmNodeStore? _store;
 
-    // The store gives an order of its own (IXdmDocumentOrder); set with the store, once.
-    // CompareDocumentOrder reads it for every comparison: a type check of the store there scanned
-    // the store type's interfaces each time, and made comparisons slower for every store.
-    private bool _storeKeepsOrder;
+    // CompareDocumentOrder asks the node's store for the order (IXdmDocumentOrder) only when one of
+    // the two nodes has this mark; for other nodes it compares ids. A node of an IXdmDocumentOrder
+    // store gets it when it is attached; a store that marks its own nodes (IXdmStoreMarksOrder)
+    // sets it only on the nodes it orders, so a comparison of nodes of trees that no update
+    // changed does not call the store. It goes from false to true only.
+    private bool _asksStoreForOrder;
 
     /// <summary>
     /// The store that holds this node, or <c>null</c> when no store has attached it.
@@ -341,7 +342,9 @@ public abstract class XdmNode
     /// <param name="store">The store that holds this node.</param>
     /// <remarks>
     /// The attachment is set once and is safe on several threads at once. Attaching the node to
-    /// the store it is already attached to does nothing.
+    /// the store it is already attached to does nothing. Attach a node before another thread can
+    /// read it: the store gives it its ids, and, for a store that implements
+    /// <see cref="IXdmDocumentOrder"/>, its document order.
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="store"/> is <c>null</c>.</exception>
     /// <exception cref="InvalidOperationException">
@@ -352,10 +355,20 @@ public abstract class XdmNode
     public void AttachStore(IXdmNodeStore store)
     {
         ArgumentNullException.ThrowIfNull(store);
-        var previous = Interlocked.CompareExchange(ref _store, store, null);
+        var previous = Volatile.Read(ref _store);
         if (previous == null)
-            Volatile.Write(ref _storeKeepsOrder, store is IXdmDocumentOrder);
-        else if (!ReferenceEquals(previous, store))
+        {
+            // The mark is written before the store is published, and CompareExchange is a full
+            // fence: a thread that sees the store sees the mark. When the exchange fails, a mark
+            // can stay on a node of another store; it costs a call to that store's order, which
+            // the comparison makes only through a type test.
+            if (store is IXdmDocumentOrder && store is not IXdmStoreMarksOrder)
+                Volatile.Write(ref _asksStoreForOrder, true);
+            previous = Interlocked.CompareExchange(ref _store, store, null);
+            if (previous == null)
+                return;
+        }
+        if (!ReferenceEquals(previous, store))
             throw new InvalidOperationException(
                 $"Node {Id} is already attached to another node store ({previous.GetType().Name}); "
                 + $"it cannot also be attached to {store.GetType().Name}. Copy the node into that store instead.");
@@ -380,6 +393,16 @@ public abstract class XdmNode
     public (ulong TreeOrdinal, NodeId Id) DocumentOrderKey => (TreeOrdinal, Id);
 
     /// <summary>
+    /// Marks this node so that <see cref="CompareDocumentOrder"/> asks its store for its order. A
+    /// store that marks its own nodes (<see cref="IXdmStoreMarksOrder"/>) calls it for every node
+    /// object whose id it orders.
+    /// </summary>
+    internal void AskStoreForOrder() => Volatile.Write(ref _asksStoreForOrder, true);
+
+    /// <summary><c>true</c> when <see cref="CompareDocumentOrder"/> asks this node's store for its order.</summary>
+    internal bool AsksStoreForOrder => Volatile.Read(ref _asksStoreForOrder);
+
+    /// <summary>
     /// Compares two nodes in XDM document order: by <see cref="TreeOrdinal"/>, then by the order
     /// of their store for a tree that an update changed (<see cref="IXdmDocumentOrder"/>), else by
     /// <see cref="Id"/>.
@@ -398,11 +421,21 @@ public abstract class XdmNode
     /// <c>&lt;&lt;</c>/<c>&gt;&gt;</c> sites.
     /// </para>
     /// <para>
-    /// Within a tree, the ids decide: the parser gives them in document order. When both nodes have
-    /// the same <see cref="Store"/> and it implements <see cref="IXdmDocumentOrder"/>, the store is
-    /// asked first: an update gives new nodes new ids wherever it puts them, so the store orders the
-    /// trees that an update changed. It returns <c>false</c> for a tree that no update changed, and
-    /// the ids decide.
+    /// Within a tree, the ids decide: the parser gives them in document order. An update gives new
+    /// nodes new ids wherever it puts them, so a store that changes its trees orders them
+    /// (<see cref="IXdmDocumentOrder"/>). When both nodes have the same <see cref="Store"/>, that
+    /// store implements the interface, and one of the two nodes is marked to ask it, the store is
+    /// asked first. It returns <c>false</c> for a tree ordinal with no changed tree, and the ids
+    /// decide.
+    /// </para>
+    /// <para>
+    /// Why this is one total order when only some nodes are marked (a store that marks its own
+    /// nodes, <see cref="IXdmStoreMarksOrder"/>): the store's key of a node that it orders by a walk
+    /// is (its tree's root id, its place in the walk + 1); of every other node, (its id, 0). The
+    /// store keeps the rule that every node object whose id it orders is marked. So an unmarked
+    /// node has the key (id, 0), and a comparison of two unmarked nodes by id gives the same result
+    /// as a comparison of their keys. Every pair is then compared by key; keys are unique (ids are,
+    /// and the two kinds differ in the second part), so the order is total and transitive.
     /// </para>
     /// </remarks>
     public static int CompareDocumentOrder(XdmNode a, XdmNode b)
@@ -412,8 +445,9 @@ public abstract class XdmNode
         int ordinalCompare = a.TreeOrdinal.CompareTo(b.TreeOrdinal);
         if (ordinalCompare != 0)
             return ordinalCompare;
-        if (a._storeKeepsOrder && a._store is { } store && ReferenceEquals(store, b._store)
-            && Unsafe.As<IXdmDocumentOrder>(store).TryCompareDocumentOrder(a, b, out var result))
+        if ((a._asksStoreForOrder || b._asksStoreForOrder)
+            && a._store is IXdmDocumentOrder order && ReferenceEquals(order, b._store)
+            && order.TryCompareDocumentOrder(a, b, out var result))
             return result;
         return a.Id.CompareTo(b.Id);
     }

@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using AwesomeAssertions;
@@ -17,9 +18,10 @@ public class StoreDocumentOrderTests
 {
     private static readonly DocumentId Doc = new(1);
 
-    // A store that orders the nodes of one tree ordinal by a position it was given, and counts
-    // the questions it is asked.
-    private sealed class OrderingStore(ulong changedOrdinal, IReadOnlyDictionary<ulong, int> positions) : IXdmNodeStore, IXdmDocumentOrder
+    // A store that orders the nodes of one tree ordinal as the documented rule says: a node of the
+    // changed tree by (the tree's root id, its position + 1), every other node by (its id, 0). It
+    // counts the questions it is asked.
+    private class OrderingStore(ulong changedOrdinal, ulong root, IReadOnlyDictionary<ulong, int> positions) : IXdmNodeStore, IXdmDocumentOrder
     {
         public int Asked { get; private set; }
 
@@ -29,13 +31,22 @@ public class StoreDocumentOrderTests
             result = 0;
             if (a.TreeOrdinal != changedOrdinal)
                 return false;
-            result = positions[a.Id.Value].CompareTo(positions[b.Id.Value]);
+            result = Key(a).CompareTo(Key(b));
             return true;
         }
+
+        private (ulong, long) Key(XdmNode node)
+            => positions.TryGetValue(node.Id.Value, out var position) ? (root, position + 1L) : (node.Id.Value, 0L);
 
         public XdmNode? GetNode(NodeId id) => null;
         public string? GetNamespaceUri(NamespaceId id) => null;
         public bool TryGetNamespaceId(string uri, out NamespaceId id) { id = NamespaceId.None; return false; }
+    }
+
+    // The same store, marking the nodes it orders itself: only a comparison with a marked node asks it.
+    private sealed class MarkingStore(ulong changedOrdinal, ulong root, IReadOnlyDictionary<ulong, int> positions)
+        : OrderingStore(changedOrdinal, root, positions), IXdmStoreMarksOrder
+    {
     }
 
     private sealed class PlainStore : IXdmNodeStore
@@ -54,7 +65,13 @@ public class StoreDocumentOrderTests
     }
 
     // Ids 1, 2, 3, 4 in the order 1, 3, 4, 2: nodes 3 and 4 were put between 1 and 2.
-    private static OrderingStore ChangedStore() => new(5, new Dictionary<ulong, int> { [1] = 0, [3] = 1, [4] = 2, [2] = 3 });
+    private static OrderingStore ChangedStore() => new(5, 1, new Dictionary<ulong, int> { [1] = 0, [3] = 1, [4] = 2, [2] = 3 });
+
+    // A changed tree with root 10, children 11 and 12, and 30 put before 11, in a tree ordinal that
+    // it shares with nodes of other trees: 1 and 2 (made before it), 20 and 21 (made after it,
+    // before the update), and 40.
+    private static readonly Dictionary<ulong, int> SharedPositions = new() { [10] = 0, [30] = 1, [11] = 2, [12] = 3 };
+    private static readonly ulong[] SharedOrder = [1, 2, 10, 30, 11, 12, 20, 21, 40];
 
     [Fact]
     public void The_store_orders_the_nodes_of_a_changed_tree()
@@ -152,6 +169,70 @@ public class StoreDocumentOrderTests
         node.Parent.Should().Be(new NodeId(ulong.MaxValue));
         node.Parent = null;
         node.Parent.Should().BeNull();
+    }
+
+    [Fact]
+    public void A_node_is_marked_to_ask_its_store_when_it_is_attached_unless_the_store_marks_its_own_nodes()
+    {
+        Node(5, 1, ChangedStore()).AsksStoreForOrder.Should().BeTrue();
+        Node(5, 1, new PlainStore()).AsksStoreForOrder.Should().BeFalse();
+        Node(5, 1, new MarkingStore(5, 10, SharedPositions)).AsksStoreForOrder.Should().BeFalse();
+        Node(5, 1, store: null).AsksStoreForOrder.Should().BeFalse();
+    }
+
+    [Fact]
+    public void A_store_that_marks_its_own_nodes_is_asked_only_when_one_of_the_two_nodes_is_marked()
+    {
+        var store = new MarkingStore(5, 10, SharedPositions);
+        var inserted = Node(5, 30, store);
+        var later = Node(5, 20, store);
+
+        // Neither is marked: the ids decide, and the store is not asked.
+        XdmNode.CompareDocumentOrder(inserted, later).Should().BePositive();
+        store.Asked.Should().Be(0);
+
+        // One of them is marked, either one: the store decides, for both argument orders.
+        inserted.AskStoreForOrder();
+        XdmNode.CompareDocumentOrder(inserted, later).Should().BeNegative();
+        XdmNode.CompareDocumentOrder(later, inserted).Should().BePositive();
+        store.Asked.Should().Be(2);
+    }
+
+    // Only the nodes whose ids the store orders are marked. A comparison of two unmarked nodes by id
+    // gives the same result as their keys, so every pair agrees with one order: each triple is
+    // consistent, and a sort of the nodes in any order gives the same list.
+    [Fact]
+    public void Marked_and_unmarked_nodes_of_one_tree_ordinal_are_in_one_total_order()
+    {
+        var store = new MarkingStore(5, 10, SharedPositions);
+        var nodes = SharedOrder.Select(id => Node(5, id, store)).ToList();
+        foreach (var node in nodes.Where(n => SharedPositions.ContainsKey(n.Id.Value)))
+            node.AskStoreForOrder();
+
+        foreach (var a in nodes)
+        {
+            foreach (var b in nodes)
+            {
+                Math.Sign(XdmNode.CompareDocumentOrder(a, b)).Should().Be(-Math.Sign(XdmNode.CompareDocumentOrder(b, a)), $"{a.Id} and {b.Id}");
+                foreach (var c in nodes)
+                {
+                    if (XdmNode.CompareDocumentOrder(a, b) < 0 && XdmNode.CompareDocumentOrder(b, c) < 0)
+                        XdmNode.CompareDocumentOrder(a, c).Should().BeNegative($"{a.Id} < {b.Id} < {c.Id}");
+                }
+            }
+        }
+        // Shuffles: every stride through the list that visits each node once, each from every start.
+        for (var stride = 1; stride < nodes.Count; stride++)
+        {
+            if (System.Numerics.BigInteger.GreatestCommonDivisor(stride, nodes.Count) != 1)
+                continue;
+            for (var start = 0; start < nodes.Count; start++)
+            {
+                var shuffled = Enumerable.Range(0, nodes.Count).Select(i => nodes[(start + i * stride) % nodes.Count]).Reverse().ToList();
+                shuffled.Sort(XdmNode.CompareDocumentOrder);
+                shuffled.Select(n => n.Id.Value).Should().Equal(SharedOrder);
+            }
+        }
     }
 
     [Fact]
