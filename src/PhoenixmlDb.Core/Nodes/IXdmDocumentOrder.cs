@@ -40,9 +40,16 @@ namespace PhoenixmlDb.Xdm.Nodes;
 /// returns <c>false</c>, or where it is not asked, must together be one total order. It is not
 /// asked for nodes of different stores, and, when it marks its own nodes, for two nodes that are
 /// not marked: those pairs are compared by id. Return <c>false</c> for a pair only when the order of
-/// their ids is their place in that order. Nodes with the same ordinal in another store are
-/// compared by id with the nodes of this store, so give the nodes of this store ordinals that no
-/// other store uses.
+/// their ids is their place in that order.
+/// </para>
+/// <para>
+/// Nodes with the same ordinal in another store are compared by id with the nodes of this store,
+/// and a node of another store with the same ordinal and the same id is taken for the same node
+/// (<c>is</c>, the removal of duplicates and <c>fn:generate-id</c> use the pair of the ordinal and
+/// the id). So the nodes of a store must have ordinals that no other store gives to its nodes. When
+/// two stores use one ordinal, both the order and the identity of their nodes can be wrong. The
+/// library gives the trees of its own stores ordinals that none of its other stores uses; it has no
+/// public member that gives such ordinals to the trees of a host's store.
 /// </para>
 /// <para>
 /// When several trees have one ordinal, a store that answers only for the trees that an update
@@ -57,9 +64,10 @@ namespace PhoenixmlDb.Xdm.Nodes;
 /// <para>
 /// The store can be asked about a node that is attached to it but that it does not hold: a
 /// namespace node, which the engine makes for the namespace axis and attaches to the store of its
-/// element, or a node that an update took out of the store. The store orders such a node by its
-/// id, as one of the "other" nodes above (the key (its id, 0)), so that it compares with the nodes
-/// of the trees that no update changed as it does by id.
+/// element, or a node that an update took out of the store. The store gives such a node a place in
+/// the same total order, with no exception. A store that uses the keys above gives it the key (its
+/// id, 0), so that it compares with the nodes of the trees that no update changed as it does by
+/// id.
 /// </para>
 /// <para>
 /// The order the store gives is the same for the same two nodes until the store changes again;
