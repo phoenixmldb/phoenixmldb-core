@@ -54,6 +54,12 @@ namespace PhoenixmlDb.Xdm.Nodes;
 /// public member that gives such ordinals to the trees of a host's store.
 /// </para>
 /// <para>
+/// A node with no <see cref="XdmNode.Store"/> is also compared by id with the nodes of this store
+/// that have its ordinal, so it can make a cycle with the order of a changed tree. A node with no
+/// store must not have an ordinal of this store when it can be compared with this store's nodes.
+/// The default ordinal is 0: do not use 0 for a tree that an update changes.
+/// </para>
+/// <para>
 /// When several trees have one ordinal, a store that answers only for the trees that an update
 /// changed, and returns <c>false</c> for the others, usually breaks this rule: some pairs are then
 /// in its order and the others in the order of the ids, and the order is not transitive. One order
@@ -79,6 +85,11 @@ namespace PhoenixmlDb.Xdm.Nodes;
 /// </para>
 /// <para>
 /// The method can be called on several threads at once while the store is not changed.
+/// </para>
+/// <para>
+/// Do not call <see cref="XdmNode.CompareDocumentOrder"/> from the method: it can call the method
+/// again for the same nodes, and the calls then do not end. Where the rules above allow the order
+/// of the ids, return <c>false</c>.
 /// </para>
 /// </remarks>
 public interface IXdmDocumentOrder

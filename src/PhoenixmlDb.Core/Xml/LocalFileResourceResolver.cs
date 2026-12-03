@@ -1,56 +1,118 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Xml;
 
 namespace PhoenixmlDb.Core.Xml;
 
 /// <summary>
-/// Default <see cref="IXmlResourceResolver"/> implementation: resolves <c>file:</c> (local
-/// filesystem) URIs directly and, unless <see cref="AllowRemote"/> is set, blocks any other
-/// scheme (e.g. <c>http:</c>, <c>https:</c>) as a security precaution against
-/// server-side-request-forgery via <c>xi:include href</c>.
+/// Default <see cref="IXmlResourceResolver"/> implementation. It reads a local file only if it is
+/// under one of <see cref="AllowedRoots"/>, and an <c>http:</c> or <c>https:</c> resource only if
+/// <see cref="AllowRemote"/> is set. It reads nothing else, and by default it reads nothing.
 /// </summary>
+/// <remarks>
+/// A resource is read into memory, up to <see cref="MaxResourceBytes"/>, before it is parsed or
+/// decoded. The text and nodes made from it take more memory.
+/// </remarks>
 public sealed class LocalFileResourceResolver : IXmlResourceResolver
 {
+    private static readonly TimeSpan DefaultRemoteTimeout = TimeSpan.FromSeconds(30);
+
     /// <summary>
-    /// Whether non-local (e.g. <c>http:</c>/<c>https:</c>) URIs may be fetched. Defaults to
-    /// <see langword="false"/>.
+    /// Shared client for (opt-in) <c>AllowRemote</c> fetches.
     /// </summary>
+    private static readonly HttpClient SharedRemoteClient = new(NewRemoteHandler())
+    {
+        Timeout = DefaultRemoteTimeout,
+    };
+
+    private readonly string[] _allowedRoots = [];
+    private readonly Lazy<ApprovedFile.Root[]> _roots = new(static () => []);
+
+    /// <summary>
+    /// Whether <c>http:</c> and <c>https:</c> resources may be fetched. Defaults to
+    /// <see langword="false"/>. It never allows a file, on this computer or on a network share.
+    /// </summary>
+    /// <remarks>
+    /// Any address can then be fetched, also one on a private network or on this computer.
+    /// Redirects are not followed. Cookies are not kept or sent, so a resource that needs them
+    /// cannot be included. The request and its whole response are given 30 seconds, but
+    /// looking up the host's name may take longer than that.
+    /// </remarks>
     public bool AllowRemote { get; init; }
 
     /// <summary>
-    /// Maximum size (characters for XML, bytes for text) of a single resolved resource; <c>&lt;= 0</c>
-    /// = unlimited. An oversized resource surfaces as a resource error (fallback-eligible).
+    /// The folders that local files may be read from, with everything below them, as full paths.
+    /// None by default, and then no local file is read.
     /// </summary>
-    public long MaxResourceBytes { get; init; }
+    /// <remarks>
+    /// <para>
+    /// A file is opened only if its path is under a root. It is read only if the file that is
+    /// then open is under a root too, with every link resolved. That can be checked on Linux
+    /// (but not Android) and Windows; on other systems, and where it cannot be checked, every file
+    /// is refused. Write each root with its exact upper- and lower-case letters, and on Windows
+    /// with its long names, on a drive letter. A root that cannot be resolved, or that is a
+    /// whole volume, approves nothing.
+    /// </para>
+    /// <para>
+    /// <b>Only people you trust may be able to change what is in a root</b>, or replace the root
+    /// or a folder above it. The roots are resolved once, at the first use. Someone who can write
+    /// in a root can put a hard link there to a file outside it, which is then read. They can also
+    /// put a link or a special file there: opening it may wait or have another effect, before it
+    /// can be refused, and a special file that can be read like an ordinary one may be read up to
+    /// the limit. Mounted folders and mapped drives under a root are part of it.
+    /// </para>
+    /// </remarks>
+    public IReadOnlyList<string> AllowedRoots
+    {
+        get => _allowedRoots;
+        init
+        {
+            var roots = value?.ToArray() ?? [];
+            _allowedRoots = roots;
+            _roots = new Lazy<ApprovedFile.Root[]>(() => ApprovedFile.ResolveRoots(roots));
+        }
+    }
 
     /// <summary>
-    /// Shared client for the (opt-in) <c>AllowRemote</c> <c>parse="text"</c> fetch. Auto-redirect
-    /// is disabled so an allowed fetch cannot be bounced to an unintended host (e.g. a cloud
-    /// metadata endpoint), and a bounded timeout prevents a hung remote from stalling the caller.
+    /// Maximum size of a single resolved resource, in bytes (and for XML also in characters).
+    /// Default 64 MiB; <c>&lt;= 0</c> = unlimited. An oversized resource surfaces as a resource
+    /// error (fallback-eligible). In <see cref="XIncludeProcessor.Expand"/>, the lower limit of
+    /// this one and <see cref="XIncludeOptions.MaxResourceBytes"/> applies, where both are set.
     /// </summary>
-    private static readonly HttpClient RemoteTextClient = new(
-        new SocketsHttpHandler { AllowAutoRedirect = false })
-    {
-        Timeout = TimeSpan.FromSeconds(30),
-    };
+    public long MaxResourceBytes { get; init; } = 64L * 1024 * 1024;
+
+    /// <summary>For tests of remote fetches without a network.</summary>
+    internal HttpClient RemoteClient { get; init; } = SharedRemoteClient;
+
+    /// <summary>For tests: how long one remote request and its whole response may take.</summary>
+    internal TimeSpan RemoteTimeout { get; init; } = DefaultRemoteTimeout;
 
     /// <inheritdoc />
-    public XmlReader ResolveXml(Uri absolute)
+    public XmlReader ResolveXml(Uri absolute) => ResolveXml(absolute, MaxResourceBytes, limiter: null);
+
+    /// <summary><see cref="ResolveXml(Uri)"/> within one expansion, whose limits also apply.</summary>
+    internal XmlReader ResolveXml(Uri absolute, long maxBytes, XIncludeLimiter? limiter)
     {
         if (!absolute.IsAbsoluteUri)
         {
             throw new XIncludeException(isFatal: true, $"XInclude resource URI must be absolute: '{absolute}'.");
         }
 
+        var isFile = absolute.IsFile;
+        var bytes = isFile
+            ? ReadFile(absolute, maxBytes, limiter)
+            : ReadRemote(absolute, accept: null, acceptLanguage: null, maxBytes, limiter, out _);
+
         // Secure settings for the sub-parse: no DTD processing (blocks XXE / billion-laughs)
         // and no further external-entity/URI resolution. Whitespace is preserved by default
-        // (IgnoreWhitespace = false) so included content round-trips faithfully. XmlResolver
-        // stays null here (the reader must not itself dereference anything); the local-file
-        // branch below opens its own stream, and the remote branch below builds a separate
-        // settings instance with a resolver that can actually fetch.
+        // (IgnoreWhitespace = false) so included content round-trips faithfully. The reader gets
+        // only the bytes already read; it must not itself dereference anything.
         var settings = new XmlReaderSettings
         {
             DtdProcessing = DtdProcessing.Prohibit,
@@ -58,69 +120,32 @@ public sealed class LocalFileResourceResolver : IXmlResourceResolver
             IgnoreWhitespace = false,
             CloseInput = true,
         };
-        if (MaxResourceBytes > 0)
+        if (maxBytes > 0)
         {
-            settings.MaxCharactersInDocument = MaxResourceBytes;
+            settings.MaxCharactersInDocument = maxBytes;
         }
 
-        // Uri.IsFile is true for BOTH local paths (file:///c:/x.xml) and UNC paths
-        // (file://attacker-host/share/x.xml, IsUnc == true, LocalPath == \\attacker-host\
-        // share\x.xml). A UNC file: URI reaches a remote host over SMB and must go through
-        // the same AllowRemote gate as http/https — otherwise it's an SSRF bypass. Any
-        // host-bearing file: URI (including file://localhost/...) parses as IsUnc == true,
-        // so only a hostless file: URI is treated as genuinely local.
-        var isLocalFile = absolute.IsFile
-            && !absolute.IsUnc
-            && string.IsNullOrEmpty(absolute.Host);
-
-        if (isLocalFile)
-        {
-            var stream = File.OpenRead(absolute.LocalPath);
-            try
-            {
-                return XmlReader.Create(stream, settings);
-            }
-            catch
-            {
-                stream.Dispose();
-                throw;
-            }
-        }
-
-        if (!AllowRemote)
-        {
-            throw new XIncludeException(
-                isFatal: true,
-                $"XInclude remote resource blocked (AllowRemote is false): '{absolute}'.");
-        }
-
-        // AllowRemote = true: fetch the resource for real. XmlUrlResolver handles http(s)
-        // (and, for a UNC file: URI, the SMB fetch) for the *initial* input only — DTD
-        // processing stays Prohibit so any DTD/external-entity reference inside the fetched
-        // content is still blocked (no XXE via a remote document).
-        var remoteSettings = new XmlReaderSettings
-        {
-            DtdProcessing = DtdProcessing.Prohibit,
-            XmlResolver = new XmlUrlResolver(),
-            IgnoreWhitespace = false,
-            CloseInput = true,
-        };
-        if (MaxResourceBytes > 0)
-        {
-            remoteSettings.MaxCharactersInDocument = MaxResourceBytes;
-        }
-
-        return XmlReader.Create(absolute.AbsoluteUri, remoteSettings);
+        var content = new MemoryStream(bytes, writable: false);
+        return isFile
+            ? XmlReader.Create(content, settings)
+            : XmlReader.Create(content, settings, absolute.AbsoluteUri);
     }
 
     /// <inheritdoc />
+    public string ResolveText(Uri absolute, string? encoding, string? accept, string? acceptLanguage) =>
+        ResolveText(absolute, encoding, accept, acceptLanguage, MaxResourceBytes, limiter: null);
+
+    /// <summary>
+    /// <see cref="ResolveText(Uri, string?, string?, string?)"/> within one expansion, whose
+    /// limits also apply.
+    /// </summary>
     [System.Diagnostics.CodeAnalysis.SuppressMessage(
         "Design",
         "CA1031:Do not catch general exception types",
-        Justification = "Any failure reading/fetching the text resource (I/O, network, ...) " +
-            "must be surfaced as a non-fatal XIncludeException so ProcessInclude can route it " +
-            "through fallback recovery.")]
-    public string ResolveText(Uri absolute, string? encoding, string? accept, string? acceptLanguage)
+        Justification = "Any failure fetching the text resource must be surfaced as a non-fatal " +
+            "XIncludeException so ProcessInclude can route it through fallback recovery.")]
+    internal string ResolveText(Uri absolute, string? encoding, string? accept, string? acceptLanguage,
+        long maxBytes, XIncludeLimiter? limiter)
     {
         if (!absolute.IsAbsoluteUri)
         {
@@ -130,44 +155,24 @@ public sealed class LocalFileResourceResolver : IXmlResourceResolver
                 $"XInclude resource URI must be absolute: '{absolute}'.");
         }
 
-        var isLocalFile = absolute.IsFile && !absolute.IsUnc && string.IsNullOrEmpty(absolute.Host);
-
-        Encoding? enc = null;
-        if (!string.IsNullOrEmpty(encoding))
+        // Access is checked first, and only then the encoding. So a resource that may not be used
+        // is refused, whatever its encoding is. A local error does not give the address.
+        Encoding? enc;
+        byte[] bytes;
+        string? charset = null;
+        if (absolute.IsFile)
         {
-            try
-            {
-                enc = Encoding.GetEncoding(encoding);
-            }
-            catch (ArgumentException ex)
-            {
-                throw new XIncludeException(XIncludeErrorKind.ResourceError, isFatal: false,
-                    $"Unknown parse=text encoding '{encoding}'.", ex);
-            }
+            using var stream = OpenFile(absolute);
+            enc = TextEncoding(encoding, hidesTarget: true);
+            bytes = ReadOpened(stream, maxBytes, limiter);
         }
-
-        if (isLocalFile)
+        else
         {
+            CheckRemoteAllowed(absolute);
+            enc = TextEncoding(encoding, hidesTarget: false);
             try
             {
-                if (MaxResourceBytes > 0)
-                {
-                    var len = new FileInfo(absolute.LocalPath).Length;
-                    if (len > MaxResourceBytes)
-                    {
-                        throw new XIncludeException(XIncludeErrorKind.ResourceError, isFatal: false,
-                            $"resource '{absolute}' exceeds MaxResourceBytes ({MaxResourceBytes}).");
-                    }
-                }
-
-                var bytes = File.ReadAllBytes(absolute.LocalPath);
-                // Explicit encoding wins; else detect BOM; else UTF-8.
-                if (enc != null)
-                {
-                    return enc.GetString(StripBom(bytes, enc));
-                }
-
-                return DecodeWithBomOrUtf8(bytes);
+                bytes = ReadRemote(absolute, accept, acceptLanguage, maxBytes, limiter, out charset);
             }
             catch (XIncludeException)
             {
@@ -176,104 +181,170 @@ public sealed class LocalFileResourceResolver : IXmlResourceResolver
             catch (Exception ex)
             {
                 throw new XIncludeException(XIncludeErrorKind.ResourceError, isFatal: false,
-                    $"Could not read text resource '{absolute}': {ex.Message}", ex);
+                    $"Could not fetch text resource '{absolute}': {ex.Message}", ex);
             }
         }
 
-        if (!AllowRemote)
+        // Explicit encoding wins; else the response's charset; else detect BOM; else UTF-8.
+        if (enc is null && !string.IsNullOrEmpty(charset))
         {
-            throw new XIncludeException(XIncludeErrorKind.ResourceError, isFatal: true,
-                $"XInclude remote text resource blocked (AllowRemote is false): '{absolute}'.");
+            try
+            {
+                enc = Encoding.GetEncoding(charset);
+            }
+            catch (ArgumentException)
+            {
+                // fall through to BOM/UTF-8
+            }
         }
 
-        // AllowRemote http(s): fetch with content-negotiation headers, decode by
-        // encoding→charset→BOM→UTF-8.
+        return enc is null ? DecodeWithBomOrUtf8(bytes) : enc.GetString(StripBom(bytes, enc));
+    }
+
+    /// <summary>
+    /// How the shared client fetches. Auto-redirect is disabled, so a response cannot send an
+    /// allowed fetch on to another address. Cookies are not kept: the client is shared, and one
+    /// request's cookies must not go with another's.
+    /// </summary>
+    internal static SocketsHttpHandler NewRemoteHandler() => new() { AllowAutoRedirect = false, UseCookies = false };
+
+    /// <summary>
+    /// The encoding that a parse="text" include names, or <see langword="null"/> when it names
+    /// none. A name that is not known is a resource error that is not fatal. For a local file,
+    /// the error is marked so that the address of the file is not given with it.
+    /// </summary>
+    private static Encoding? TextEncoding(string? encoding, bool hidesTarget)
+    {
+        if (string.IsNullOrEmpty(encoding))
+        {
+            return null;
+        }
+
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, absolute);
-            if (!string.IsNullOrEmpty(accept))
-            {
-                req.Headers.TryAddWithoutValidation("Accept", accept);
-            }
-
-            if (!string.IsNullOrEmpty(acceptLanguage))
-            {
-                req.Headers.TryAddWithoutValidation("Accept-Language", acceptLanguage);
-            }
-
-            using var resp = RemoteTextClient.Send(req);
-            resp.EnsureSuccessStatusCode();
-            if (MaxResourceBytes > 0 && resp.Content.Headers.ContentLength is { } contentLength
-                && contentLength > MaxResourceBytes)
-            {
-                throw new XIncludeException(XIncludeErrorKind.ResourceError, isFatal: false,
-                    $"resource '{absolute}' exceeds MaxResourceBytes ({MaxResourceBytes}).");
-            }
-
-            // Read the body with a hard cap: the Content-Length check above is advisory (a hostile
-            // or chunked response may omit or lie about it), so bound the actual bytes read so a
-            // no-length streaming response cannot pull unbounded data into memory.
-            var bytes = ReadCapped(resp, absolute);
-            if (enc != null)
-            {
-                return enc.GetString(StripBom(bytes, enc));
-            }
-
-            var charset = resp.Content.Headers.ContentType?.CharSet;
-            if (!string.IsNullOrEmpty(charset))
-            {
-                try
-                {
-                    var c = Encoding.GetEncoding(charset);
-                    return c.GetString(StripBom(bytes, c));
-                }
-                catch (ArgumentException)
-                {
-                    // fall through to BOM/UTF-8
-                }
-            }
-
-            return DecodeWithBomOrUtf8(bytes);
+            return Encoding.GetEncoding(encoding);
         }
-        catch (XIncludeException)
-        {
-            throw;
-        }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
         {
             throw new XIncludeException(XIncludeErrorKind.ResourceError, isFatal: false,
-                $"Could not fetch text resource '{absolute}': {ex.Message}", ex);
+                $"Unknown parse=text encoding '{encoding}'.", ex)
+            {
+                HidesTarget = hidesTarget,
+            };
         }
     }
 
-    // Reads the response body, capping the number of bytes at MaxResourceBytes when set (<= 0 =
-    // unlimited). Reading one byte past the cap and finding data left = over the limit → a
-    // fallback-eligible resource error, even when Content-Length is absent (chunked responses).
-    private byte[] ReadCapped(HttpResponseMessage resp, Uri absolute)
+    private byte[] ReadFile(Uri absolute, long maxBytes, XIncludeLimiter? limiter)
     {
-        if (MaxResourceBytes <= 0)
+        using var stream = OpenFile(absolute);
+        return ReadOpened(stream, maxBytes, limiter);
+    }
+
+    private FileStream OpenFile(Uri absolute)
+    {
+        try
         {
-            return resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+            return ApprovedFile.Open(absolute, _roots.Value);
+        }
+        catch (Exception ex) when (ApprovedFile.IsPathError(ex))
+        {
+            throw LocalReadError();
+        }
+    }
+
+    private static byte[] ReadOpened(FileStream stream, long maxBytes, XIncludeLimiter? limiter)
+    {
+        try
+        {
+            return ReadLimitedAsync(buffer => new ValueTask<int>(stream.Read(buffer.Span)), maxBytes, limiter)
+                .AsTask().GetAwaiter().GetResult();
+        }
+        catch (Exception ex) when (ApprovedFile.IsPathError(ex))
+        {
+            throw LocalReadError();
+        }
+    }
+
+    // No inner exception: its message can have the path.
+    private static XIncludeException LocalReadError() =>
+        new(XIncludeErrorKind.ResourceError, isFatal: false, "XInclude could not read a local file.")
+        {
+            HidesTarget = true,
+        };
+
+    private void CheckRemoteAllowed(Uri absolute)
+    {
+        if (!AllowRemote || (absolute.Scheme != Uri.UriSchemeHttp && absolute.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new XIncludeException(XIncludeErrorKind.ResourceError, isFatal: true,
+                "XInclude access to a remote resource is not allowed. Only http: and https: "
+                + "resources can be fetched, and only when AllowRemote is true.")
+            {
+                HidesTarget = true,
+            };
+        }
+    }
+
+    private byte[] ReadRemote(Uri absolute, string? accept, string? acceptLanguage, long maxBytes,
+        XIncludeLimiter? limiter, out string? charset)
+    {
+        CheckRemoteAllowed(absolute);
+
+        // One deadline for the request and for reading the whole response. The response is not
+        // buffered first, so that the limit applies while it is read: a Content-Length can be
+        // missing or wrong.
+        using var deadline = new CancellationTokenSource(RemoteTimeout);
+        using var request = new HttpRequestMessage(HttpMethod.Get, absolute);
+        if (!string.IsNullOrEmpty(accept))
+        {
+            request.Headers.TryAddWithoutValidation("Accept", accept);
         }
 
-        using var stream = resp.Content.ReadAsStream();
-        using var buffer = new MemoryStream();
-        var chunk = new byte[81920];
-        long total = 0;
-        int read;
-        while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
+        if (!string.IsNullOrEmpty(acceptLanguage))
         {
-            total += read;
-            if (total > MaxResourceBytes)
+            request.Headers.TryAddWithoutValidation("Accept-Language", acceptLanguage);
+        }
+
+        using var response = RemoteClient.Send(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+        response.EnsureSuccessStatusCode();
+        charset = response.Content.Headers.ContentType?.CharSet;
+        using var stream = response.Content.ReadAsStream(deadline.Token);
+        return ReadLimitedAsync(buffer => stream.ReadAsync(buffer, deadline.Token), maxBytes, limiter)
+            .AsTask().GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// Reads to the end, or until a limit is passed. It never asks for more than one byte over
+    /// what is left, and relies on nothing but the bytes it gets. Every byte read counts towards
+    /// the total of the expansion, also when the resource is then refused.
+    /// </summary>
+    internal static async ValueTask<byte[]> ReadLimitedAsync(Func<Memory<byte>, ValueTask<int>> read,
+        long maxBytes, XIncludeLimiter? limiter)
+    {
+        using var content = new MemoryStream();
+        var chunk = new byte[81920];
+        while (true)
+        {
+            var left = Math.Min(
+                maxBytes > 0 ? maxBytes - content.Length : long.MaxValue,
+                limiter?.ResourceBytesLeft ?? long.MaxValue);
+            var size = (int)Math.Min(chunk.Length - 1, left) + 1;
+            var count = await read(chunk.AsMemory(0, size)).ConfigureAwait(false);
+            if (count == 0)
             {
-                throw new XIncludeException(XIncludeErrorKind.ResourceError, isFatal: false,
-                    $"resource '{absolute}' exceeds MaxResourceBytes ({MaxResourceBytes}).");
+                return content.ToArray();
             }
 
-            buffer.Write(chunk, 0, read);
-        }
+            // The total first: passing it is fatal, and passing both must be too.
+            limiter?.ConsumeResourceBytes(count);
+            if (maxBytes > 0 && content.Length + count > maxBytes)
+            {
+                throw new XIncludeException(XIncludeErrorKind.ResourceError, isFatal: false,
+                    $"An XInclude resource is larger than MaxResourceBytes ({maxBytes}).");
+            }
 
-        return buffer.ToArray();
+            await content.WriteAsync(chunk.AsMemory(0, count)).ConfigureAwait(false);
+        }
     }
 
     private static byte[] StripBom(byte[] bytes, Encoding enc)

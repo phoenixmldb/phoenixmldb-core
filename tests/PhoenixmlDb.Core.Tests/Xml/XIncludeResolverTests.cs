@@ -20,7 +20,7 @@ public class XIncludeResolverTests
         File.WriteAllText(tmp, "<r><a/></r>");
         try
         {
-            var r = new LocalFileResourceResolver();
+            var r = new LocalFileResourceResolver { AllowedRoots = [Path.GetTempPath()] };
             using var reader = r.ResolveXml(new Uri(tmp));
             var doc = new XmlDocument();
             doc.Load(reader);
@@ -51,8 +51,8 @@ public class XIncludeResolverTests
         var r = new LocalFileResourceResolver();
 
         // file://somehost/share/x.xml is IsFile == true but IsUnc == true (LocalPath
-        // \\somehost\share\x.xml) — must be treated as remote, not local, and blocked
-        // by the same AllowRemote gate as http/https. This is the SSRF-via-SMB bypass.
+        // \\somehost\share\x.xml) — it reaches another computer, so it must be blocked, whatever
+        // AllowRemote says.
         Action unc = () => r.ResolveXml(new Uri("file://somehost/share/x.xml"));
 
         unc.Should().Throw<XIncludeException>().Which.IsFatal.Should().BeTrue();
@@ -78,7 +78,7 @@ public class XIncludeResolverTests
         File.WriteAllText(tmp, "héllo & <stuff>");
         try
         {
-            var r = new LocalFileResourceResolver();
+            var r = new LocalFileResourceResolver { AllowedRoots = [Path.GetTempPath()] };
 
             var text = r.ResolveText(new Uri(tmp), encoding: null, accept: null, acceptLanguage: null);
 
@@ -97,7 +97,7 @@ public class XIncludeResolverTests
         File.WriteAllBytes(tmp, System.Text.Encoding.Latin1.GetBytes("café"));
         try
         {
-            var r = new LocalFileResourceResolver();
+            var r = new LocalFileResourceResolver { AllowedRoots = [Path.GetTempPath()] };
 
             var text = r.ResolveText(new Uri(tmp), encoding: "iso-8859-1", accept: null, acceptLanguage: null);
 
@@ -116,7 +116,7 @@ public class XIncludeResolverTests
         File.WriteAllText(tmp, "x");
         try
         {
-            var r = new LocalFileResourceResolver();
+            var r = new LocalFileResourceResolver { AllowedRoots = [Path.GetTempPath()] };
 
             Action act = () => r.ResolveText(new Uri(tmp), encoding: "no-such-enc", accept: null, acceptLanguage: null);
 
@@ -147,6 +147,11 @@ public class XIncludeResolverTests
         options.AllowRemote.Should().BeFalse();
         options.MaxIncludeDepth.Should().Be(40);
         options.Resolver.Should().BeNull();
+        options.MaxResourceBytes.Should().Be(64L * 1024 * 1024);
+        options.MaxResourceRequests.Should().Be(1024);
+        options.MaxTotalResourceBytes.Should().Be(128L * 1024 * 1024);
+        new LocalFileResourceResolver().MaxResourceBytes.Should().Be(64L * 1024 * 1024);
+        new LocalFileResourceResolver().AllowedRoots.Should().BeEmpty();
     }
 
     [Fact]

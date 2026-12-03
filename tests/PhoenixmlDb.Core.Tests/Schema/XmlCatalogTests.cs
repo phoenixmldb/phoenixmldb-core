@@ -235,6 +235,319 @@ public sealed class XmlCatalogTests
         again.Identity.Should().Be(first.Identity);
     }
 
+    /// <summary>
+    /// A delegates to C and then B; C delegates to A and then D. B and D both know the name.
+    /// Delegation ends at a fixed depth, and from there B is reached first. A lookup that asked
+    /// each catalog only once would give D.
+    /// </summary>
+    [Fact]
+    public void A_cycle_of_catalogs_gives_the_target_that_the_depth_decides()
+    {
+        var catalog = Load(Catalog("""<delegateURI uriStartString="urn:x:" catalog="a.xml"/>"""),
+            File("a.xml", """
+                <delegateURI uriStartString="urn:x:" catalog="c.xml"/>
+                <delegateURI uriStartString="urn:x:" catalog="b.xml"/>
+                """),
+            File("b.xml", """<uri name="urn:x:n" uri="file:///b"/>"""),
+            File("c.xml", """
+                <delegateURI uriStartString="urn:x:" catalog="a.xml"/>
+                <delegateURI uriStartString="urn:x:" catalog="d.xml"/>
+                """),
+            File("d.xml", """<uri name="urn:x:n" uri="file:///d"/>"""));
+        catalog.ResolveUri("urn:x:n").Should().Be(new Uri("file:///b"));
+        catalog.Select("urn:x:n", null, default).Target.Should().Be(new Uri("file:///b"));
+    }
+
+    [Fact]
+    public void A_catalog_named_by_several_entries_is_asked_in_the_order_of_the_longest()
+    {
+        var catalog = Load(Catalog("""
+            <delegateURI uriStartString="urn:x" catalog="one.xml"/>
+            <delegateURI uriStartString="urn:x:" catalog="two.xml"/>
+            <delegateURI uriStartString="urn:x:n" catalog="one.xml"/>
+            """),
+            File("one.xml", """<uri name="urn:x:n" uri="file:///one"/>"""),
+            File("two.xml", """<uri name="urn:x:n" uri="file:///two"/><uri name="urn:x:m" uri="file:///two-m"/>"""));
+        catalog.ResolveUri("urn:x:n").Should().Be(new Uri("file:///one"));
+        catalog.ResolveUri("urn:x:m").Should().Be(new Uri("file:///two-m"));
+    }
+
+    [Fact]
+    public void Of_two_entries_that_are_equally_long_the_first_wins()
+    {
+        var catalog = Load(Catalog("""
+            <rewriteURI uriStartString="urn:r:" rewritePrefix="file:///first/"/>
+            <rewriteURI uriStartString="urn:r:" rewritePrefix="file:///second/"/>
+            <uriSuffix uriSuffix=".end" uri="file:///first-end"/>
+            <uriSuffix uriSuffix=".end" uri="file:///second-end"/>
+            """));
+        catalog.ResolveUri("urn:r:a").Should().Be(new Uri("file:///first/a"));
+        catalog.ResolveUri("urn:s:a.end").Should().Be(new Uri("file:///first-end"));
+    }
+
+    // ── a rewrite that makes no URI ──
+
+    private const string NoUri = "urn:r://[";
+
+    private const string RewriteToNoUri = """
+        <rewriteURI uriStartString="urn:r:" rewritePrefix="mem:"/>
+        <uriSuffix uriSuffix="[" uri="file:///suffix"/>
+        """;
+
+    [Fact]
+    public void After_a_rewrite_that_makes_no_uri_the_public_lookup_skips_the_suffixes_and_goes_on()
+    {
+        Uri.TryCreate("mem://[", UriKind.Absolute, out _).Should().BeFalse("the test needs a rewrite that makes no URI");
+        var later = File("next.xml", $"""<uri name="{NoUri}" uri="file:///later"/>""");
+
+        Load(Catalog(RewriteToNoUri)).ResolveUri(NoUri).Should().BeNull();
+        Load(Catalog(RewriteToNoUri + """<nextCatalog catalog="next.xml"/>"""), later)
+            .ResolveUri(NoUri).Should().Be(new Uri("file:///later"));
+        Load(Catalog(RewriteToNoUri + """<delegateURI uriStartString="urn:r:" catalog="next.xml"/>"""), later)
+            .ResolveUri(NoUri).Should().Be(new Uri("file:///later"));
+        Load(Catalog(RewriteToNoUri + $"""<system systemId="{NoUri}" uri="file:///system"/>"""))
+            .ResolveUri(NoUri).Should().Be(new Uri("file:///system"));
+    }
+
+    [Fact]
+    public void After_a_rewrite_that_makes_no_uri_the_schema_compiler_tries_nothing_else()
+    {
+        var later = File("next.xml", $"""<uri name="{NoUri}" uri="file:///later"/>""");
+        string[] entries =
+        [
+            RewriteToNoUri,
+            RewriteToNoUri + """<nextCatalog catalog="next.xml"/>""",
+            RewriteToNoUri + """<delegateURI uriStartString="urn:r:" catalog="next.xml"/>""",
+            RewriteToNoUri + $"""<system systemId="{NoUri}" uri="file:///system"/>""",
+        ];
+        foreach (var entry in entries)
+            Load(Catalog(entry), later).Select(NoUri, null, default).Should().Be(new Selection(SelectionKind.NotUri));
+    }
+
+    [Fact]
+    public void A_publicid_urn_that_stands_for_another_one_is_looked_up_as_that_one()
+    {
+        const string nested = "urn:publicid:urn%3Apublicid%3Athing";
+        XmlCatalog.UnwrapPublicIdUrn(nested).Should().Be("urn:publicid:thing");
+        var catalog = Load(Catalog("""<public publicId="thing" uri="file:///thing"/>"""));
+        catalog.ResolveUri(nested).Should().Be(new Uri("file:///thing"));
+        catalog.ResolvePublic("urn:publicid:thing").Should().Be(new Uri("file:///thing"));
+        catalog.Select(nested, null, default).Target.Should().Be(new Uri("file:///thing"));
+    }
+
+    // ── limits and addresses that are refused ──
+
+    [Theory]
+    [InlineData(10, 100)]
+    [InlineData(100, 10)]
+    public async Task At_most_one_byte_more_than_a_limit_is_read_of_a_catalog(long document, long total)
+    {
+        using var stream = new CountingStream(30);
+        var act = async () => await XmlCatalog.LoadAsync([CatalogUri], SchemaAccessGate.SuppliedOnly,
+            [SchemaSource.FromStore(CatalogUri, _ => new ValueTask<Stream>(stream), "1")],
+            new SchemaCompileOptions { MaxDocumentBytes = document, MaxTotalBytes = total });
+        // Of a catalog the two limits have one message.
+        await act.Should().ThrowAsync<SchemaCompilationException>()
+            .WithMessage("The catalog 'mem://test/cat/catalog.xml' is larger than the limit for what one load may read.");
+        stream.Taken.Should().Be(11);
+        stream.Closed.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task An_exception_where_the_stream_of_a_catalog_is_closed_takes_the_place_of_the_size_error()
+    {
+        var failure = new IOException("closing");
+        using var stream = new CountingStream(30) { Closing = () => throw failure };
+        var act = async () => await XmlCatalog.LoadAsync([CatalogUri], SchemaAccessGate.SuppliedOnly,
+            [SchemaSource.FromStore(CatalogUri, _ => new ValueTask<Stream>(stream), "1")],
+            new SchemaCompileOptions { MaxDocumentBytes = 10 });
+        (await act.Should().ThrowAsync<IOException>()).Which.Should().BeSameAs(failure);
+    }
+
+    /// <summary>Two sources with one absolute URI, of which only the second can be made again. Nothing is opened.</summary>
+    [Fact]
+    public async Task A_source_is_refused_also_where_a_later_one_replaces_it()
+    {
+        var root = new Uri("file:///t/catalog.xml");
+        Uri.TryCreate(root, "//b.xsd", out var edge).Should().BeTrue();
+        if (SchemaUri.Canonical(edge!) is not null)
+        {
+            OperatingSystem.IsLinux().Should().BeFalse("this address has no canonical form on Linux");
+            return;
+        }
+        var replacement = new Uri(edge!.AbsoluteUri);
+        SchemaUri.Canonical(replacement).Should().NotBeNull();
+
+        var act = async () => await XmlCatalog.LoadAsync([root], SchemaAccessGate.SuppliedOnly,
+        [
+            SchemaSource.FromText(Catalog(""), root),
+            SchemaSource.FromText(Catalog(""), edge),
+            SchemaSource.FromText(Catalog(""), replacement),
+        ]);
+        (await act.Should().ThrowAsync<SchemaCompilationException>().WithMessage(SchemaUri.RefusedMessage))
+            .Which.Diagnostics.Should().ContainSingle().Which.SourceUri.Should().BeNull();
+    }
+
+    [Fact]
+    public void What_the_schema_compiler_is_given_takes_from_its_allowance()
+    {
+        var catalog = Load(Catalog("""
+            <uri name="a" uri="file:///a"/>
+            <rewriteURI uriStartString="urn:r:" rewritePrefix="file:///r/"/>
+            """));
+        foreach (var (name, target) in new[] { ("a", new Uri("file:///a")), ("urn:r:b", new Uri("file:///r/b")) })
+        {
+            var cost = AddressAllowance.PerAddress + AddressAllowance.LengthOf(target);
+            catalog.Select(name, new AddressAllowance(cost - 1), default).Kind.Should().Be(SelectionKind.OverLimit);
+            catalog.Select(name, new AddressAllowance(cost), default).Should().Be(new Selection(SelectionKind.Found, target));
+        }
+        catalog.Select("nothing", new AddressAllowance(0), default).Kind.Should().Be(SelectionKind.None);
+    }
+
+    /// <summary>Short text only: the test gives the load an allowance that is nearly nothing.</summary>
+    [Fact]
+    public async Task Every_address_a_load_makes_counts_whether_it_is_kept_or_not()
+    {
+        var longer = "mem://test/" + new string('a', 100) + "/";
+        // A later entry that would be used does not save the load.
+        foreach (var entry in new[] { "<uri name=\"a\" uri=\"b\"/>", "<uri name=\"a\" uri=\"http://[\"/>" })
+        {
+            var text = Catalog(string.Concat(Enumerable.Repeat(entry, 40)) + "<uri name=\"z\" uri=\"z\"/>", $"xml:base=\"{longer}\"");
+            SchemaSource[] sources = [SchemaSource.FromText(text, CatalogUri)];
+
+            var act = async () => await XmlCatalog.LoadWithAsync([CatalogUri], SchemaAccessGate.SuppliedOnly, sources,
+                null, new AddressAllowance(0), default);
+
+            var diagnostic = (await act.Should().ThrowAsync<SchemaCompilationException>().WithMessage(AddressAllowance.LimitMessage))
+                .Which.Diagnostics.Should().ContainSingle().Which;
+            diagnostic.SourceUri.Should().BeNull();
+            (await XmlCatalog.LoadAsync([CatalogUri], SchemaAccessGate.SuppliedOnly, sources))
+                .ResolveUri("z").Should().Be(new Uri(longer + "z"));
+        }
+    }
+
+    /// <summary>An address that is a file, whose path changes when it is made again. Nothing is opened.</summary>
+    [Theory]
+    [InlineData("""<nextCatalog catalog="//b.xsd"/>""")]
+    [InlineData("""<delegateURI uriStartString="a" catalog="//b.xsd"/>""")]
+    public async Task A_link_that_cannot_be_made_again_fails_the_load(string link)
+    {
+        var root = new Uri("file:///t/catalog.xml");
+        Uri.TryCreate(root, "//b.xsd", out var edge).Should().BeTrue();
+        if (SchemaUri.Canonical(edge!) is not null)
+        {
+            OperatingSystem.IsLinux().Should().BeFalse("this address has no canonical form on Linux");
+            return;
+        }
+
+        var act = async () => await XmlCatalog.LoadAsync([root], SchemaAccessGate.SuppliedOnly,
+            [SchemaSource.FromText(Catalog(link), root)]);
+        (await act.Should().ThrowAsync<SchemaCompilationException>().WithMessage(SchemaUri.RefusedMessage))
+            .Which.Diagnostics.Should().ContainSingle().Which.SourceUri.Should().Be(root.AbsoluteUri);
+
+        // A root and a source that nothing uses are refused too, and the failure names neither.
+        SchemaSource[] plain = [SchemaSource.FromText(Catalog(""), root)];
+        var asRoot = async () => await XmlCatalog.LoadAsync([edge!], SchemaAccessGate.SuppliedOnly, plain);
+        var asSource = async () => await XmlCatalog.LoadAsync([root], SchemaAccessGate.SuppliedOnly,
+            [.. plain, SchemaSource.FromText(Catalog(""), edge!)]);
+        foreach (var refused in new[] { asRoot, asSource })
+            (await refused.Should().ThrowAsync<SchemaCompilationException>().WithMessage(SchemaUri.RefusedMessage))
+                .Which.Diagnostics.Should().ContainSingle().Which.SourceUri.Should().BeNull();
+    }
+
+    // ── loading ──
+
+    private sealed class CatalogGate(Dictionary<string, string> files) : ISchemaAccessGate
+    {
+        public List<SchemaDocumentRequest> Asked { get; } = [];
+        public string Identity => "catalogs";
+
+        public ValueTask<SchemaDocumentContent?> OpenAsync(SchemaDocumentRequest request, CancellationToken cancellationToken)
+        {
+            Asked.Add(request);
+            return new(files.TryGetValue(request.Uri.AbsoluteUri, out var text)
+                ? new SchemaDocumentContent(new MemoryStream(System.Text.Encoding.UTF8.GetBytes(text)), "1")
+                : null);
+        }
+
+        public ValueTask<string?> GetVersionAsync(SchemaDocumentRequest request, CancellationToken cancellationToken) => default;
+    }
+
+    [Fact]
+    public async Task What_a_file_delegates_to_is_read_before_its_next_catalogs_and_each_file_once()
+    {
+        var gate = new CatalogGate(new()
+        {
+            ["mem://test/cat/catalog.xml"] = Catalog("""
+                <nextCatalog catalog="next.xml"/>
+                <delegateURI uriStartString="urn:d:" catalog="delegated.xml"/>
+                <delegateURI uriStartString="urn:e:" catalog="./delegated.xml"/>
+                """),
+            ["mem://test/cat/delegated.xml"] = Catalog("""<nextCatalog catalog="after.xml"/>"""),
+            ["mem://test/cat/after.xml"] = Catalog("""
+                <delegateURI uriStartString="urn:d:" catalog="catalog.xml"/>
+                <uri name="urn:e:n" uri="file:///after"/>
+                """),
+            ["mem://test/cat/next.xml"] = Catalog("""<delegateURI uriStartString="urn:f:" catalog="delegated.xml"/>"""),
+        });
+
+        // The root is asked for in the caller's words, and named in its canonical form after that.
+        var catalog = await XmlCatalog.LoadAsync([new Uri("MEM://test/cat/catalog.xml")], gate);
+
+        gate.Asked.Select(r => r.Uri.AbsoluteUri).Should().Equal("mem://test/cat/catalog.xml",
+            "mem://test/cat/delegated.xml", "mem://test/cat/after.xml", "mem://test/cat/next.xml");
+        catalog.Documents.Select(d => d.Uri.AbsoluteUri).Should().Equal(gate.Asked.Select(r => r.Uri.AbsoluteUri));
+        gate.Asked.Select(r => r.Location).Should().Equal("MEM://test/cat/catalog.xml", "delegated.xml", "after.xml", "next.xml");
+        gate.Asked[0].Uri.OriginalString.Should().Be("MEM://test/cat/catalog.xml");
+        gate.Asked[1].Referrer!.OriginalString.Should().Be("mem://test/cat/catalog.xml");
+        catalog.Documents[0].Uri.OriginalString.Should().Be("mem://test/cat/catalog.xml");
+        catalog.ResolveUri("urn:e:n").Should().Be(new Uri("file:///after"));
+    }
+
+    /// <summary>
+    /// The shared file is in the top tree, as a next catalog, and in the tree it is delegated to.
+    /// The allowance has no room left to grow, so what is read adds nothing, and exactly what
+    /// one parse of each file costs is left in it.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task A_file_in_two_trees_is_parsed_once(int missing)
+    {
+        const string location = "s.xml";
+        const string target = "t";
+        var shared = new Uri(CatalogUri, location);
+        SchemaSource[] sources =
+        [
+            SchemaSource.FromText(Catalog($"""
+                <delegateURI uriStartString="urn:d:" catalog="{location}"/>
+                <nextCatalog catalog="{location}"/>
+                """), CatalogUri),
+            SchemaSource.FromText(Catalog($"""<uri name="n" uri="{target}"/>"""), shared),
+        ];
+        // Two links in the first file and one target in the shared one. Each result is no longer
+        // than its base and its text together, so it costs no more than they do.
+        var cost = (3 * AddressAllowance.PerAddress)
+            + (2 * (AddressAllowance.LengthOf(CatalogUri) + location.Length))
+            + AddressAllowance.LengthOf(shared) + target.Length;
+        var allowance = new AddressAllowance();
+        allowance.AddRead(long.MaxValue);
+        allowance.TryCharge(long.MaxValue - cost + missing).Should().BeTrue();
+
+        var act = async () => await XmlCatalog.LoadWithAsync([CatalogUri], SchemaAccessGate.SuppliedOnly, sources,
+            null, allowance, default);
+
+        if (missing > 0)
+        {
+            await act.Should().ThrowAsync<SchemaCompilationException>().WithMessage(AddressAllowance.LimitMessage);
+            return;
+        }
+        var catalog = await act();
+        catalog.ResolveUri("n").Should().Be(new Uri(shared, target));
+        catalog.Documents.Should().HaveCount(2);
+        allowance.TryCharge(1).Should().BeFalse("the load took all that was left");
+    }
+
     // ── prefer ──
 
     [Theory]

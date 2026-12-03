@@ -75,7 +75,13 @@ public static class XIncludeProcessor
     /// <param name="baseUri">The absolute base URI of <paramref name="doc"/>, against which
     /// relative <c>href</c>s (as adjusted by any in-scope <c>xml:base</c>) are resolved.</param>
     /// <param name="options">XInclude processing options (resolver, remote policy, depth).</param>
-    /// <returns>The same <paramref name="doc"/>, with its <c>xi:include</c>s expanded.</returns>
+    /// <returns>
+    /// The same <paramref name="doc"/>, with its <c>xi:include</c>s expanded.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown when <see cref="XIncludeOptions.Enabled"/> is <see langword="false"/>.
+    /// <paramref name="doc"/> is not changed or looked at.
+    /// </exception>
     /// <exception cref="XIncludeException">
     /// Thrown on a malformed <c>xi:include</c> (including a malformed xpointer), a cyclic or
     /// over-deep inclusion, a resource-safety limit (<see cref="XIncludeErrorKind.LimitExceeded"/>),
@@ -95,6 +101,12 @@ public static class XIncludeProcessor
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(baseUri);
         ArgumentNullException.ThrowIfNull(options);
+
+        if (!options.Enabled)
+        {
+            throw new InvalidOperationException(
+                "XIncludeOptions.Enabled is false. Set it to true before calling Expand.");
+        }
 
         var resolver = options.Resolver
             ?? new LocalFileResourceResolver { AllowRemote = options.AllowRemote, MaxResourceBytes = options.MaxResourceBytes };
@@ -263,6 +275,27 @@ public static class XIncludeProcessor
         && string.Equals(e.NamespaceURI, XIncludeNamespace, StringComparison.Ordinal)
         && string.Equals(e.LocalName, "fallback", StringComparison.Ordinal);
 
+    // An accept or accept-language value can have only the characters U+0020 to U+007E. The
+    // message names the attribute and not its value, which can have any character.
+    private static void CheckHeaderAttribute(XmlElement include, string name)
+    {
+        if (!include.HasAttribute(name))
+        {
+            return;
+        }
+
+        foreach (var c in include.GetAttribute(name))
+        {
+            if (c is < ' ' or > '~')
+            {
+                throw new XIncludeException(
+                    XIncludeErrorKind.MalformedInclude,
+                    isFatal: true,
+                    $"xi:include has a character that is not allowed in its {name} attribute.");
+            }
+        }
+    }
+
     [System.Diagnostics.CodeAnalysis.SuppressMessage(
         "Design",
         "CA1031:Do not catch general exception types",
@@ -286,18 +319,24 @@ public static class XIncludeProcessor
             : include.HasAttribute("xpointer") ? include.GetAttribute("xpointer")
             : null;
 
-        if (string.Equals(parse, "text", StringComparison.Ordinal))
-        {
-            ProcessTextInclude(masterDoc, include, href, baseUri, options, resolver, activeStack, limiter);
-            return;
-        }
-
-        if (!string.Equals(parse, "xml", StringComparison.Ordinal))
+        // XInclude 1.1, section 3.1: these errors are fatal, and they are found before any
+        // resource is used. parse is checked first, then accept, then accept-language.
+        if (!string.Equals(parse, "text", StringComparison.Ordinal)
+            && !string.Equals(parse, "xml", StringComparison.Ordinal))
         {
             throw new XIncludeException(
                 XIncludeErrorKind.MalformedInclude,
                 isFatal: true,
                 $"xi:include has invalid parse='{parse}'.");
+        }
+
+        CheckHeaderAttribute(include, "accept");
+        CheckHeaderAttribute(include, "accept-language");
+
+        if (string.Equals(parse, "text", StringComparison.Ordinal))
+        {
+            ProcessTextInclude(masterDoc, include, href, baseUri, options, resolver, activeStack, limiter);
+            return;
         }
 
         // Same-document inclusion: an xpointer with no href selects from the master document
@@ -396,10 +435,13 @@ public static class XIncludeProcessor
         // error is fatal, exactly as in SP1. A resolver failure that is itself fatal (e.g. a
         // blocked remote/UNC fetch under AllowRemote=false) is never fallback-eligible and
         // rethrows unchanged.
+        limiter.CountResourceRequest();
         var fragment = new XmlDocument { PreserveWhitespace = true };
         try
         {
-            using var reader = resolver.ResolveXml(target);
+            using var reader = resolver is LocalFileResourceResolver local
+                ? local.ResolveXml(target, MaxResourceBytes(options, local), limiter)
+                : resolver.ResolveXml(target);
             fragment.Load(reader);
         }
         catch (XIncludeException xie) when (xie.IsFatal)
@@ -518,7 +560,10 @@ public static class XIncludeProcessor
         {
             RecoverWithFallback(masterDoc, include, fallback, baseUri, options, resolver, activeStack,
                 new XIncludeException(XIncludeErrorKind.ResourceError, isFatal: false,
-                    $"same-document xpointer '{xpointer}' selected no nodes."),
+                    $"same-document xpointer '{xpointer}' selected no nodes.")
+                {
+                    HidesTarget = true,
+                },
                 baseUri, limiter);
             return;
         }
@@ -749,14 +794,17 @@ public static class XIncludeProcessor
                 $"xi:include href '{href}' is not a valid URI.", ex);
         }
 
+        var encoding = include.HasAttribute("encoding") ? include.GetAttribute("encoding") : null;
+        var accept = include.HasAttribute("accept") ? include.GetAttribute("accept") : null;
+        var acceptLanguage = include.HasAttribute("accept-language") ? include.GetAttribute("accept-language") : null;
+
+        limiter.CountResourceRequest();
         string text;
         try
         {
-            text = resolver.ResolveText(
-                textTarget,
-                include.HasAttribute("encoding") ? include.GetAttribute("encoding") : null,
-                include.HasAttribute("accept") ? include.GetAttribute("accept") : null,
-                include.HasAttribute("accept-language") ? include.GetAttribute("accept-language") : null);
+            text = resolver is LocalFileResourceResolver local
+                ? local.ResolveText(textTarget, encoding, accept, acceptLanguage, MaxResourceBytes(options, local), limiter)
+                : resolver.ResolveText(textTarget, encoding, accept, acceptLanguage);
         }
         catch (XIncludeException xie) when (xie.IsFatal)
         {
@@ -772,6 +820,12 @@ public static class XIncludeProcessor
         var textNode = masterDoc.CreateTextNode(text);
         include.ParentNode!.ReplaceChild(textNode, include);
     }
+
+    /// <summary>The lower of the two limits on one resource that are set, or 0 when neither is.</summary>
+    private static long MaxResourceBytes(XIncludeOptions options, LocalFileResourceResolver resolver) =>
+        options.MaxResourceBytes <= 0 ? Math.Max(0, resolver.MaxResourceBytes)
+        : resolver.MaxResourceBytes <= 0 ? options.MaxResourceBytes
+        : Math.Min(options.MaxResourceBytes, resolver.MaxResourceBytes);
 
     /// <summary>
     /// Handles a resource error (fetch/parse failure) on an <c>xi:include</c> target: recovers
@@ -792,6 +846,17 @@ public static class XIncludeProcessor
     {
         if (fallback is null)
         {
+            if (resourceError is XIncludeException { HidesTarget: true })
+            {
+                throw new XIncludeException(
+                    XIncludeErrorKind.ResourceError,
+                    isFatal: true,
+                    $"{resourceError.Message} The xi:include has no xi:fallback.")
+                {
+                    HidesTarget = true,
+                };
+            }
+
             throw new XIncludeException(
                 XIncludeErrorKind.ResourceError,
                 isFatal: true,

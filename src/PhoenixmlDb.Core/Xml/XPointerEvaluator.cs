@@ -1,5 +1,7 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 using System.Xml;
 using System.Xml.XPath;
@@ -12,7 +14,8 @@ namespace PhoenixmlDb.Core.Xml;
 /// <c>element()</c>, <c>xmlns()</c>, and <c>xpath1()</c> schemes. <c>xpath1()</c> uses
 /// System.Xml's built-in XPath 1.0 engine. Returns the selected nodes in document order
 /// (empty if nothing is selected); throws a fatal <see cref="XIncludeException"/> for a
-/// grammar-invalid pointer or an invalid <c>xpath1()</c> expression.
+/// grammar-invalid pointer or an invalid <c>xpath1()</c> expression. An <c>element()</c> part
+/// whose data is not valid selects nothing, and the next part is tried.
 /// </summary>
 internal static class XPointerEvaluator
 {
@@ -40,7 +43,7 @@ internal static class XPointerEvaluator
                     BindXmlns(nsmgr, data);
                     break;
                 case "element":
-                    var el = EvaluateElement(target, data, nsmgr);
+                    var el = EvaluateElement(target, data);
                     if (el.Count > 0) return el;
                     break;
                 case "xpath1":
@@ -72,10 +75,10 @@ internal static class XPointerEvaluator
     {
         var nsmgr = new XmlNamespaceManager(target.NameTable);
         nsmgr.AddNamespace("xml", XmlNamespace);
-        // A shorthand id is a validated NCName (no quotes possible), so the single-quoted literal
-        // is safe. An element() id-root step, however, is not pre-validated — a stray quote there
-        // makes the XPath literal syntactically invalid. Treat that as a malformed pointer (fatal)
-        // rather than letting the raw XPathException escape the evaluator's contract.
+        // Both callers check the id first: a shorthand pointer with IsShorthand, and the name in
+        // an element() part with IsNCName. Neither accepts a quote, so the id stays inside the
+        // single-quoted literal. If the expression is not valid all the same, that is a malformed
+        // pointer (fatal), and the raw XPathException does not escape the evaluator's contract.
         try
         {
             return ToList(target.SelectNodes($"//*[@xml:id='{id}']", nsmgr));
@@ -136,54 +139,137 @@ internal static class XPointerEvaluator
         return parts;
     }
 
+    private const string XmlnsNamespace = "http://www.w3.org/2000/xmlns/";
+
+    /// <summary>
+    /// XPointer xmlns() scheme: <c>NCName S? '=' S? EscapedNamespaceName</c>, where S is a space,
+    /// tab, CR or LF. A part that does not have this form, or that would bind the prefix
+    /// <c>xml</c> or <c>xmlns</c> or the namespace of either, is ignored: it is not an error and
+    /// changes nothing. A later part for the same prefix replaces the earlier binding. The
+    /// namespace name can be empty, and its last character is kept as it is.
+    /// </summary>
     private static void BindXmlns(XmlNamespaceManager nsmgr, string data)
     {
-        // data is "prefix=uri".
         int eq = data.IndexOf('=', StringComparison.Ordinal);
-        if (eq <= 0) throw Malformed($"xmlns() part must be 'prefix=uri': '{data}'.");
-        var prefix = data[..eq].Trim();
-        var uri = data[(eq + 1)..].Trim();
-        if (prefix.Length == 0) throw Malformed($"xmlns() part has empty prefix: '{data}'.");
+        if (eq < 0) return;
+
+        int end = eq;
+        while (end > 0 && IsXPointerSpace(data[end - 1])) end--;
+        var prefix = data[..end];
+
+        int start = eq + 1;
+        while (start < data.Length && IsXPointerSpace(data[start])) start++;
+        var uri = data[start..];
+
+        if (!IsNCName(prefix)) return;
+        if (string.Equals(prefix, "xml", StringComparison.Ordinal)
+            || string.Equals(prefix, "xmlns", StringComparison.Ordinal)
+            || string.Equals(uri, XmlNamespace, StringComparison.Ordinal)
+            || string.Equals(uri, XmlnsNamespace, StringComparison.Ordinal))
+        {
+            return;
+        }
+
         nsmgr.AddNamespace(prefix, uri);
     }
 
-    private static IReadOnlyList<XmlNode> EvaluateElement(XmlDocument target, string data, XmlNamespaceManager nsmgr)
-    {
-        // data = childSequence: (NCName)? ('/' digit+)*  — root-relative if it begins with '/'.
-        var steps = data.Split('/');
-        XmlNode? current;
-        int startIndex;
+    // S in XML 1.0: space, tab, CR or LF.
+    private static bool IsXPointerSpace(char c) => c is ' ' or '\t' or '\r' or '\n';
 
-        if (data.StartsWith('/'))
+    private static IReadOnlyList<XmlNode> EvaluateElement(XmlDocument target, string data)
+    {
+        // Without a name, the first step is empty and the document is the starting point.
+        var steps = data.Split('/');
+        if (!IsElementData(steps))
         {
-            // Leading '/' → steps[0] is empty; the document is the starting point.
-            current = target;
-            startIndex = 1;
+            // XPointer element() scheme, section 3: such a part identifies nothing. It is not an
+            // error, and the next part is tried.
+            return Array.Empty<XmlNode>();
         }
-        else
+
+        XmlNode current = target;
+        if (steps[0].Length > 0)
         {
-            // First step is an xml:id.
             var idMatches = SelectByXmlId(target, steps[0]);
             if (idMatches.Count == 0) return Array.Empty<XmlNode>();
             current = idMatches[0];
-            startIndex = 1;
         }
 
-        for (int s = startIndex; s < steps.Length; s++)
+        for (int s = 1; s < steps.Length; s++)
         {
-            var step = steps[s];
-            if (!int.TryParse(step, out var index) || index < 1)
+            // The step is a valid number, so this fails only where it is too large for an int.
+            // No element has that many children.
+            if (!int.TryParse(steps[s], NumberStyles.None, CultureInfo.InvariantCulture, out var index)
+                || NthElementChild(current, index) is not { } child)
             {
-                throw new XIncludeException(XIncludeErrorKind.MalformedInclude, isFatal: true,
-                    $"element() child-sequence step is not a positive integer: '{data}'.");
+                return Array.Empty<XmlNode>();
             }
-            var child = NthElementChild(current!, index);
-            if (child is null) return Array.Empty<XmlNode>();
             current = child;
         }
 
         return current is XmlElement ? new List<XmlNode> { current } : Array.Empty<XmlNode>();
     }
+
+    /// <summary>
+    /// Whether the data of an element() part, divided at each '/', is valid:
+    /// <c>( NCName ChildSequence? ) | ChildSequence</c>, where ChildSequence is
+    /// <c>('/' [1-9] [0-9]*)+</c>. All of it is checked before anything is looked up.
+    /// </summary>
+    private static bool IsElementData(string[] steps)
+    {
+        var name = steps[0];
+        if (name.Length == 0 ? steps.Length == 1 : !IsNCName(name)) return false;
+        for (int s = 1; s < steps.Length; s++)
+        {
+            if (!IsChildNumber(steps[s])) return false;
+        }
+        return true;
+    }
+
+    // [1-9] [0-9]*, in ASCII digits only: no sign, white space or leading zero.
+    private static bool IsChildNumber(string step)
+    {
+        if (step.Length == 0 || step[0] == '0') return false;
+        foreach (var c in step)
+        {
+            if (!char.IsAsciiDigit(c)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="text"/> is an NCName: a Name of XML 1.0 (Fifth Edition) without a
+    /// colon. Every NCName of the earlier editions is one too. The ranges are written here, so the
+    /// answer does not depend on the Unicode data of the runtime.
+    /// </summary>
+    private static bool IsNCName(string text)
+    {
+        var rest = text.AsSpan();
+        var first = true;
+        while (!rest.IsEmpty)
+        {
+            // Half of a surrogate pair decodes as U+FFFD, which a name can have, so it is refused
+            // by the status and not by the value.
+            if (Rune.DecodeFromUtf16(rest, out var rune, out var length) != OperationStatus.Done) return false;
+            if (!IsNameStart(rune.Value) && (first || !IsOtherNameChar(rune.Value))) return false;
+            first = false;
+            rest = rest[length..];
+        }
+        return !first;
+    }
+
+    // NameStartChar, without ':'.
+    private static bool IsNameStart(int c) => c
+        is (>= 'A' and <= 'Z') or '_' or (>= 'a' and <= 'z')
+        or (>= 0xC0 and <= 0xD6) or (>= 0xD8 and <= 0xF6) or (>= 0xF8 and <= 0x2FF)
+        or (>= 0x370 and <= 0x37D) or (>= 0x37F and <= 0x1FFF) or (>= 0x200C and <= 0x200D)
+        or (>= 0x2070 and <= 0x218F) or (>= 0x2C00 and <= 0x2FEF) or (>= 0x3001 and <= 0xD7FF)
+        or (>= 0xF900 and <= 0xFDCF) or (>= 0xFDF0 and <= 0xFFFD) or (>= 0x10000 and <= 0xEFFFF);
+
+    // What NameChar has and NameStartChar does not.
+    private static bool IsOtherNameChar(int c) => c
+        is '-' or '.' or (>= '0' and <= '9') or 0xB7
+        or (>= 0x300 and <= 0x36F) or (>= 0x203F and <= 0x2040);
 
     private static XmlElement? NthElementChild(XmlNode parent, int oneBasedIndex)
     {

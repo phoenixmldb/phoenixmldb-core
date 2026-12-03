@@ -43,7 +43,12 @@ public sealed class XIncludeLimitsTests
 
         var act = () => XIncludeProcessor.Expand(
             master, new System.Uri("file:///m.xml"),
-            new XIncludeOptions { Resolver = new AlwaysFailsResolver() }); // DEFAULT MaxExpansionDepth (5000)
+            new XIncludeOptions
+            {
+                Enabled = true,
+                Resolver = new AlwaysFailsResolver(),
+                MaxResourceRequests = 0, // the depth limit is what this test is about
+            }); // DEFAULT MaxExpansionDepth (5000)
 
         act.Should().Throw<XIncludeException>().Which.Kind.Should().Be(XIncludeErrorKind.LimitExceeded);
     }
@@ -56,7 +61,7 @@ public sealed class XIncludeLimitsTests
         var master = LoadDoc("<root><a/><b><c/></b></root>");
         var before = master.OuterXml;
 
-        var result = XIncludeProcessor.Expand(master, new System.Uri("file:///m.xml"), new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, new System.Uri("file:///m.xml"), new XIncludeOptions { Enabled = true });
 
         result.Should().BeSameAs(master);
         result.OuterXml.Should().Be(before);
@@ -85,7 +90,7 @@ public sealed class XIncludeLimitsTests
         // Any limit above 0 takes the large-stack route this test is about; a large one keeps the
         // result independent of the runner's speed.
         var result = XIncludeProcessor.Expand(master, new System.Uri("file:///m.xml"),
-            new XIncludeOptions { MaxXPathEvalMilliseconds = 600_000 });
+            new XIncludeOptions { Enabled = true, MaxXPathEvalMilliseconds = 600_000 });
 
         result.SelectNodes("/root/hit")!.Count.Should().Be(1);
     }
@@ -140,14 +145,14 @@ public sealed class XIncludeLimitsTests
         for (int i = 0; i < 500; i++) sb.Append("</a>");
         var master = LoadDoc($"<root xmlns:xi='{ns}'>{sb}<xi:include href='x.xml'/></root>");
         var act = () => XIncludeProcessor.Expand(master, new System.Uri("file:///m.xml"),
-            new XIncludeOptions { MaxExpansionDepth = 100 });
+            new XIncludeOptions { Enabled = true, MaxExpansionDepth = 100 });
         act.Should().Throw<XIncludeException>().Which.Kind.Should().Be(XIncludeErrorKind.LimitExceeded);
     }
 
     [Fact]
     public void Deep_fallback_chain_is_bounded_not_stackoverflow()
     {
-        // Each xi:include fetches a missing local file (non-fatal resource error → fallback), whose
+        // Each xi:include fails to fetch its target (non-fatal resource error → fallback), whose
         // fallback contains the next failing include, N deep. This path recurses ProcessInclude →
         // RecoverWithFallback → ExpandNode without the include-stack growing; MaxExpansionDepth must
         // still bound it.
@@ -161,7 +166,7 @@ public sealed class XIncludeLimitsTests
         }
         var master = LoadDoc($"<root xmlns:xi='{ns}'>{open}{close}</root>");
         var act = () => XIncludeProcessor.Expand(master, new System.Uri("file:///m.xml"),
-            new XIncludeOptions { MaxExpansionDepth = 50 });
+            new XIncludeOptions { Enabled = true, Resolver = new AlwaysFailsResolver(), MaxExpansionDepth = 50 });
         act.Should().Throw<XIncludeException>().Which.Kind.Should().Be(XIncludeErrorKind.LimitExceeded);
     }
 
@@ -179,7 +184,7 @@ public sealed class XIncludeLimitsTests
         sb.Append("</root>");
         var master = LoadDoc(sb.ToString());
         var act = () => XIncludeProcessor.Expand(master, new System.Uri("file:///m.xml"),
-            new XIncludeOptions { MaxExpandedNodes = 100_000 });
+            new XIncludeOptions { Enabled = true, MaxExpandedNodes = 100_000 });
         act.Should().Throw<XIncludeException>().Which.Kind.Should().Be(XIncludeErrorKind.LimitExceeded);
     }
 
@@ -191,7 +196,7 @@ public sealed class XIncludeLimitsTests
             $"<root xmlns:xi='{ns}'><src><a/><b/></src>" +
             "<xi:include xpointer='xpath1(//src/*)'/></root>");
         var result = XIncludeProcessor.Expand(master, new System.Uri("file:///m.xml"),
-            new XIncludeOptions { MaxExpandedNodes = 1000 });
+            new XIncludeOptions { Enabled = true, MaxExpandedNodes = 1000 });
         result.SelectNodes("/root/a")!.Count.Should().Be(1);
         result.SelectNodes("/root/b")!.Count.Should().Be(1);
     }
@@ -213,7 +218,12 @@ public sealed class XIncludeLimitsTests
                 "<xi:fallback><fb>small</fb></xi:fallback></xi:include></m>");
 
             var result = XIncludeProcessor.Expand(master, masterUri,
-                new XIncludeOptions { MaxResourceBytes = 500 });
+                new XIncludeOptions
+                {
+                    Enabled = true,
+                    MaxResourceBytes = 500,
+                    Resolver = new LocalFileResourceResolver { AllowedRoots = [dir] },
+                });
 
             // Oversized resource → resource error → fallback recovers.
             result.SelectNodes("//fb[.='small']")!.Count.Should().Be(1);

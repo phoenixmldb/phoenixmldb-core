@@ -78,13 +78,243 @@ public sealed class XPointerEvaluatorTests
         XPointerEvaluator.Evaluate(d, "element(/1/5)", 5000).Should().BeEmpty();
     }
 
-    [Fact]
-    public void Element_bad_child_sequence_is_fatal()
+    // ── the data of an element() part ──
+
+    /// <summary>
+    /// The names of the nodes that the pointer selects, in order. These tests are not about time,
+    /// so the limit for an xpath1() part is long.
+    /// </summary>
+    private static string Selected(XmlDocument d, string pointer)
+        => string.Join(' ', XPointerEvaluator.Evaluate(d, pointer, 600_000).Select(n => n.Name));
+
+    /// <summary>A document whose element <c>a</c> has exactly this xml:id, valid or not.</summary>
+    private static XmlDocument WithId(string id)
     {
-        var d = Doc("<r/>");
-        var act = () => XPointerEvaluator.Evaluate(d, "element(/1/x)", 5000);
-        act.Should().Throw<XIncludeException>()
-            .Which.Kind.Should().Be(XIncludeErrorKind.MalformedInclude);
+        var d = Doc("<a/>");
+        var attribute = d.CreateAttribute("xml", "id", "http://www.w3.org/XML/1998/namespace");
+        attribute.Value = id;
+        d.DocumentElement!.SetAttributeNode(attribute);
+        return d;
+    }
+
+    [Theory]
+    [InlineData("r", "r")]
+    [InlineData("r/1", "b1")]
+    [InlineData("/1", "r")]
+    [InlineData("/1/2", "b2")]
+    [InlineData("/1/10", "b10")]
+    [InlineData("r/10", "b10")]
+    [InlineData("missing", "")]
+    [InlineData("missing/1", "")]
+    public void Element_data_that_is_valid_selects_what_it_names(string data, string expected)
+    {
+        var children = string.Concat(Enumerable.Range(1, 10).Select(n => $"<b{n}/>"));
+        Assert.Equal(expected, Selected(Doc($"<r xml:id='r'>{children}</r>"), $"element({data})"));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("/")]
+    [InlineData("//1")]
+    [InlineData("/1/")]
+    [InlineData("r/")]
+    [InlineData("r//1")]
+    [InlineData("/0")]
+    [InlineData("/1/0")]
+    [InlineData("/00")]
+    [InlineData("/+1")]
+    [InlineData("r/+1")]
+    [InlineData("/-1")]
+    [InlineData("/ 1")]
+    [InlineData("/1 ")]
+    [InlineData(" /1")]
+    [InlineData("/1.0")]
+    [InlineData("/1/x")]
+    [InlineData("/1,0")]
+    [InlineData("/١")]
+    [InlineData("/１")]
+    public void Element_data_with_a_child_sequence_that_is_not_valid_selects_nothing(string data)
+    {
+        Assert.Equal("", Selected(Doc("<r xml:id='r'><b/></r>"), $"element({data})"));
+    }
+
+    [Theory]
+    [InlineData("/01")]
+    [InlineData("r/01")]
+    public void Element_child_numbers_have_no_leading_zero(string data)
+    {
+        Assert.Equal("", Selected(Doc("<r xml:id='r'><b/></r>"), $"element({data})"));
+    }
+
+    /// <summary>The number is valid, also where it is too large for an int, and no element has so many children.</summary>
+    [Theory]
+    [InlineData("2147483647")]
+    [InlineData("2147483648")]
+    [InlineData("4294967297")]
+    [InlineData("18446744073709551617")]
+    [InlineData("100000000000000000000000000000000000000001")]
+    public void Element_child_numbers_can_be_too_large_to_select_anything(string number)
+    {
+        var d = Doc("<r xml:id='r'><b/></r>");
+        Assert.Equal("", Selected(d, $"element(/{number})"));
+        Assert.Equal("", Selected(d, $"element(r/{number})"));
+        Assert.Equal("r", Selected(d, $"element(/{number}/1)element(r)"));
+    }
+
+    /// <summary>The document has an element with this xml:id, so only the check of the name refuses it.</summary>
+    [Theory]
+    [InlineData("1a")]
+    [InlineData("-a")]
+    [InlineData(".a")]
+    [InlineData(":")]
+    [InlineData("a:b")]
+    [InlineData(" a")]
+    [InlineData("a ")]
+    [InlineData("a b")]
+    [InlineData("a\tb")]
+    [InlineData("a\nb")]
+    [InlineData("a=b")]
+    [InlineData("a[1]")]
+    [InlineData("*")]
+    public void Element_names_that_are_not_valid_select_nothing(string name)
+    {
+        Assert.Equal("", Selected(WithId(name), $"element({name})"));
+        Assert.Equal("", Selected(WithId(name), $"element({name}/1)"));
+    }
+
+    /// <summary>
+    /// The first and the last character of each range in a Name of XML 1.0 (Fifth Edition), and
+    /// the characters beside them, as the first character of a name and as a later one.
+    /// </summary>
+    [Theory]
+    [InlineData(0x2C, false, false)]
+    [InlineData(0x2D, false, true)]
+    [InlineData(0x2E, false, true)]
+    [InlineData(0x30, false, true)]
+    [InlineData(0x39, false, true)]
+    [InlineData(0x3A, false, false)]
+    [InlineData(0x40, false, false)]
+    [InlineData(0x41, true, true)]
+    [InlineData(0x5A, true, true)]
+    [InlineData(0x5B, false, false)]
+    [InlineData(0x5F, true, true)]
+    [InlineData(0x60, false, false)]
+    [InlineData(0x61, true, true)]
+    [InlineData(0x7A, true, true)]
+    [InlineData(0x7B, false, false)]
+    [InlineData(0xB6, false, false)]
+    [InlineData(0xB7, false, true)]
+    [InlineData(0xB8, false, false)]
+    [InlineData(0xBF, false, false)]
+    [InlineData(0xC0, true, true)]
+    [InlineData(0xD6, true, true)]
+    [InlineData(0xD7, false, false)]
+    [InlineData(0xD8, true, true)]
+    [InlineData(0xF6, true, true)]
+    [InlineData(0xF7, false, false)]
+    [InlineData(0xF8, true, true)]
+    [InlineData(0x2FF, true, true)]
+    [InlineData(0x300, false, true)]
+    [InlineData(0x36F, false, true)]
+    [InlineData(0x370, true, true)]
+    [InlineData(0x37D, true, true)]
+    [InlineData(0x37E, false, false)]
+    [InlineData(0x37F, true, true)]
+    [InlineData(0x1FFF, true, true)]
+    [InlineData(0x2000, false, false)]
+    [InlineData(0x200B, false, false)]
+    [InlineData(0x200C, true, true)]
+    [InlineData(0x200D, true, true)]
+    [InlineData(0x200E, false, false)]
+    [InlineData(0x203E, false, false)]
+    [InlineData(0x203F, false, true)]
+    [InlineData(0x2040, false, true)]
+    [InlineData(0x2041, false, false)]
+    [InlineData(0x206F, false, false)]
+    [InlineData(0x2070, true, true)]
+    [InlineData(0x218F, true, true)]
+    [InlineData(0x2190, false, false)]
+    [InlineData(0x2BFF, false, false)]
+    [InlineData(0x2C00, true, true)]
+    [InlineData(0x2FEF, true, true)]
+    [InlineData(0x2FF0, false, false)]
+    [InlineData(0x3000, false, false)]
+    [InlineData(0x3001, true, true)]
+    [InlineData(0xD7FF, true, true)]
+    [InlineData(0xE000, false, false)]
+    [InlineData(0xF8FF, false, false)]
+    [InlineData(0xF900, true, true)]
+    [InlineData(0xFDCF, true, true)]
+    [InlineData(0xFDD0, false, false)]
+    [InlineData(0xFDEF, false, false)]
+    [InlineData(0xFDF0, true, true)]
+    [InlineData(0xFFFD, true, true)]
+    [InlineData(0xFFFE, false, false)]
+    [InlineData(0xFFFF, false, false)]
+    [InlineData(0x10000, true, true)]
+    [InlineData(0xEFFFF, true, true)]
+    [InlineData(0xF0000, false, false)]
+    [InlineData(0x10FFFF, false, false)]
+    public void Element_names_have_the_characters_of_an_NCName(int codePoint, bool first, bool later)
+    {
+        var character = char.ConvertFromUtf32(codePoint);
+        Assert.Equal(first ? "a" : "", Selected(WithId(character + "x"), $"element({character}x)"));
+        Assert.Equal(later ? "a" : "", Selected(WithId("x" + character), $"element(x{character})"));
+    }
+
+    /// <summary>It is not a character, and it is not taken for U+FFFD, which a name can have.</summary>
+    [Fact]
+    public void Half_of_a_surrogate_pair_in_an_element_name_selects_nothing()
+    {
+        // Not InlineData: the text of an attribute argument cannot have half of a pair.
+        string[] names = ["\ud800", "x\ud800", "\ud800x", "x\udc00", "\udc00\ud800"];
+        foreach (var name in names)
+        {
+            Assert.Equal("", Selected(WithId(name), $"element({name})"));
+            Assert.Equal("", Selected(WithId("�"), $"element({name})"));
+            Assert.Equal("", Selected(WithId("x�"), $"element({name})"));
+        }
+    }
+
+    /// <summary>With balanced quotes, the rest of the text would be a condition of its own in a search.</summary>
+    [Theory]
+    [InlineData("x' or 'a'='a")]
+    [InlineData("x' or 'a'='b")]
+    public void Balanced_quotes_in_an_element_name_select_nothing(string name)
+    {
+        Assert.Equal("", Selected(WithId("y"), $"element({name})"));
+    }
+
+    [Theory]
+    [InlineData("'")]
+    [InlineData("a'b")]
+    [InlineData("a'b/1")]
+    [InlineData("\"")]
+    [InlineData("a\"b")]
+    [InlineData("a^(b")]
+    [InlineData("a(b)")]
+    public void Other_text_that_is_not_an_element_name_selects_nothing(string data)
+    {
+        Assert.Equal("", Selected(WithId("a"), $"element({data})"));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("/0")]
+    [InlineData("/1/x")]
+    [InlineData("a'b")]
+    [InlineData("x' or 'a'='b")]
+    public void After_element_data_that_is_not_valid_the_next_part_is_tried(string data)
+    {
+        var d = Doc("<r xml:id='r'><b/></r>");
+        Assert.Equal("b", Selected(d, $"element({data})element(r/1)"));
+        Assert.Equal("b", Selected(d, $"element({data}) xpath1(/r/b)"));
+    }
+
+    [Fact]
+    public void The_next_part_is_used_where_an_element_part_is_not_valid()
+    {
+        Assert.Equal("r", Selected(Doc("<r/>"), "element(/0)element(/1)"));
     }
 
     [Fact]
@@ -103,6 +333,51 @@ public sealed class XPointerEvaluatorTests
         var nodes = XPointerEvaluator.Evaluate(d, "xmlns(p=urn:foo)xpath1(//p:e)", 5000);
         nodes.Should().ContainSingle();
         nodes[0].InnerText.Should().Be("hit");
+    }
+
+    private const string XmlnsDoc =
+        "<r xmlns:foo='urn:foo' xmlns:bar='urn:bar'><foo:e>foo</foo:e><bar:e>bar</bar:e><e>none</e></r>";
+
+    // xmlns() scheme: NCName S? '=' S? EscapedNamespaceName. A part that is not valid, or that
+    // binds xml, xmlns or their namespaces, is ignored and changes nothing.
+    [Theory]
+    [InlineData("xmlns(p = urn:foo)xpath1(//p:e)", "foo")]
+    [InlineData("xmlns(p\t=\r\n urn:foo)xpath1(//p:e)", "foo")]
+    [InlineData("xmlns(p=urn:bar)xmlns(p=urn:foo)xpath1(//p:e)", "foo")]
+    [InlineData("xmlns(p=urn:foo )xpath1(//p:e)", "")]
+    [InlineData("xmlns(=urn:foo)xpath1(//e)", "none")]
+    [InlineData("xmlns(urn:foo)xpath1(//e)", "none")]
+    [InlineData("xmlns(p:q=urn:foo)xpath1(//e)", "none")]
+    [InlineData("xmlns(1p=urn:foo)xpath1(//e)", "none")]
+    [InlineData("xmlns(xml=urn:foo)xpath1(//e)", "none")]
+    [InlineData("xmlns(xmlns=urn:foo)xpath1(//e)", "none")]
+    [InlineData("xmlns(p=http://www.w3.org/XML/1998/namespace)xpath1(//e)", "none")]
+    [InlineData("xmlns(p=http://www.w3.org/2000/xmlns/)xpath1(//e)", "none")]
+    [InlineData("xmlns(p=urn:foo)xmlns( p=urn:bar)xpath1(//p:e)", "foo")]
+    [InlineData("xmlns(p=urn:foo)xmlns(p=http://www.w3.org/2000/xmlns/)xpath1(//p:e)", "foo")]
+    [InlineData("xmlns(p=urn:foo)xmlns(p=http://www.w3.org/XML/1998/namespace)xpath1(//p:e)", "foo")]
+    public void Xmlns_parts_follow_the_scheme_and_others_are_ignored(string text, string expected)
+    {
+        var nodes = XPointerEvaluator.Evaluate(Doc(XmlnsDoc), text, 5000);
+        string.Concat(nodes.Select(n => n.InnerText)).Should().Be(expected);
+    }
+
+    [Fact]
+    public void An_xmlns_part_with_space_before_its_prefix_binds_nothing()
+    {
+        // The part is ignored, so p is not bound, and the xpath1() expression is not valid.
+        var act = () => XPointerEvaluator.Evaluate(Doc(XmlnsDoc), "xmlns( p=urn:foo)xpath1(//p:e)", 5000);
+        act.Should().Throw<XIncludeException>()
+            .Which.Kind.Should().Be(XIncludeErrorKind.MalformedInclude);
+    }
+
+    [Fact]
+    public void An_xmlns_part_can_bind_a_prefix_to_no_namespace()
+    {
+        // From the code, not yet proved by a run: p is bound to the empty name, and //p:e then
+        // selects the element that has no namespace.
+        var nodes = XPointerEvaluator.Evaluate(Doc(XmlnsDoc), "xmlns(p=)xpath1(//p:e)", 5000);
+        string.Concat(nodes.Select(n => n.InnerText)).Should().Be("none");
     }
 
     [Fact]

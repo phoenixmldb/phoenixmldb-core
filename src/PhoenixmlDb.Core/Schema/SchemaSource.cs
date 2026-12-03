@@ -31,8 +31,17 @@ public sealed class SchemaSource
 
     /// <summary>
     /// A token that changes when the content does: a hash of the text, or the version id of a
-    /// stored schema. A compiled schema is reused for as long as every document's token is unchanged.
+    /// stored schema. A compiled schema is reused only where every document's token is unchanged.
     /// </summary>
+    /// <remarks>
+    /// In the whole of one <see cref="SchemaCache"/>, the same URI and version must always mean
+    /// the same content, in every accepted spelling of the URI, whatever store, gate or request
+    /// they come from. Use versions that differ, or separate caches, for example for different
+    /// customers. The cache cannot check this: a wrong version can make it give out the wrong
+    /// schema. The function that opens a source can be called on another thread than the one that
+    /// asks for the schema. It must not call the cache that is compiling it and wait for the
+    /// answer, or wait for a lock that the cache's caller holds.
+    /// </remarks>
     public string Version { get; }
 
     internal ValueTask<Stream> OpenAsync(CancellationToken cancellationToken) => _open(cancellationToken);

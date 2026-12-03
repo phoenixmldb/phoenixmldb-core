@@ -7,15 +7,27 @@ public sealed record SchemaCompileOptions
     public static SchemaCompileOptions Default { get; } = new();
 
     /// <summary>
-    /// The largest single schema document, in bytes. Reading stops there: no more than this is
-    /// taken from any one stream. 16 MiB by default.
+    /// The largest single schema document, in bytes. At most one byte more than this is taken
+    /// from any one stream, which tells whether it has more. Nothing more is read then. 16 MiB by
+    /// default. With zero or less, only an empty document is within the limit, and one byte can
+    /// still be read to tell.
     /// </summary>
     public long MaxDocumentBytes { get; init; } = 16L * 1024 * 1024;
 
-    /// <summary>The most all the documents of one compilation may come to, in bytes. 64 MiB by default.</summary>
+    /// <summary>
+    /// The most all the documents of one compilation may come to, in bytes. At most one byte more
+    /// than this is taken from all the streams together, which tells whether there is more.
+    /// Nothing more is read then. Every byte that a stream returns counts, also of a document
+    /// that is not used. 64 MiB by default. With zero or less, only empty documents are within
+    /// the limit, and one byte can still be read to tell. It does not limit the memory a
+    /// compilation uses.
+    /// </summary>
     public long MaxTotalBytes { get; init; } = 64L * 1024 * 1024;
 
-    /// <summary>The most documents one compilation may read, roots included. 1,024 by default.</summary>
+    /// <summary>
+    /// The most documents one compilation may ask for, roots included: each address once, whether
+    /// or not its document can be read. They are counted before they are read. 1,024 by default.
+    /// </summary>
     public int MaxDocuments { get; init; } = 1024;
 
     /// <summary>

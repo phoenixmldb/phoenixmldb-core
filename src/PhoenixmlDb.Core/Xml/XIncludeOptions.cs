@@ -7,16 +7,17 @@ public sealed class XIncludeOptions
 {
     /// <summary>
     /// Whether XInclude processing is performed at all. Defaults to <see langword="false"/>
-    /// (opt-in).
+    /// (opt-in): <see cref="XIncludeProcessor.Expand"/> then throws
+    /// <see cref="System.InvalidOperationException"/> and does not change or look at the document.
     /// </summary>
     public bool Enabled { get; init; }
 
     /// <summary>
-    /// Whether remote (non-local-file) resources may be included. Defaults to
-    /// <see langword="false"/> — only local file resources are resolved unless explicitly
-    /// enabled. Applies when <see cref="Resolver"/> is <see langword="null"/> and the default
-    /// <see cref="LocalFileResourceResolver"/> is used; a custom <see cref="Resolver"/> is
-    /// responsible for enforcing its own remote-access policy.
+    /// Whether <c>http:</c> and <c>https:</c> resources may be included. Defaults to
+    /// <see langword="false"/>. It never allows a file. Applies when <see cref="Resolver"/> is
+    /// <see langword="null"/> and the default <see cref="LocalFileResourceResolver"/> is used; a
+    /// <see cref="Resolver"/> that is set enforces its own remote-access policy. See
+    /// <see cref="LocalFileResourceResolver.AllowRemote"/> for what this allows.
     /// </summary>
     public bool AllowRemote { get; init; }
 
@@ -45,11 +46,35 @@ public sealed class XIncludeOptions
     public long MaxExpandedNodes { get; init; } = 10_000_000;
 
     /// <summary>
-    /// Maximum size, in characters/bytes, of a single fetched resource. Guards against one small
-    /// include pulling in an enormous resource. Enforced by <see cref="LocalFileResourceResolver"/>;
-    /// a custom <see cref="Resolver"/> enforces its own. Default 64 MiB; <c>&lt;= 0</c> = unlimited.
+    /// Maximum size, in bytes (and for XML also in characters), of a single fetched resource.
+    /// Guards against one small include pulling in an enormous resource. Enforced by
+    /// <see cref="LocalFileResourceResolver"/>, whose own
+    /// <see cref="LocalFileResourceResolver.MaxResourceBytes"/> applies too: the lower of the two
+    /// that are set. A custom <see cref="Resolver"/> enforces its own. Default 64 MiB;
+    /// <c>&lt;= 0</c> = unlimited.
     /// </summary>
     public long MaxResourceBytes { get; init; } = 64L * 1024 * 1024;
+
+    /// <summary>
+    /// Maximum number of resources one <see cref="XIncludeProcessor.Expand"/> call asks its
+    /// resolver for, whether or not it gets them: XML and text, at every level, and in
+    /// <c>xi:fallback</c>. It applies to every <see cref="Resolver"/>. Passing it is fatal
+    /// (<see cref="XIncludeErrorKind.LimitExceeded"/>). Default 1,024; <c>&lt;= 0</c> = unlimited.
+    /// </summary>
+    public int MaxResourceRequests { get; init; } = 1024;
+
+    /// <summary>
+    /// Maximum number of bytes <see cref="LocalFileResourceResolver"/> reads, in all, for one
+    /// <see cref="XIncludeProcessor.Expand"/> call. Passing it is fatal
+    /// (<see cref="XIncludeErrorKind.LimitExceeded"/>). Default 128 MiB; <c>&lt;= 0</c> = unlimited.
+    /// </summary>
+    /// <remarks>
+    /// What a custom <see cref="Resolver"/> reads is not counted, also when it uses a
+    /// <see cref="LocalFileResourceResolver"/> itself. This is not a limit on memory: the text and
+    /// nodes made from the bytes take more. A host that expands more than one document for a
+    /// request needs a limit of its own for the request.
+    /// </remarks>
+    public long MaxTotalResourceBytes { get; init; } = 128L * 1024 * 1024;
 
     /// <summary>
     /// Wall-clock budget, in milliseconds, for a single XPointer <c>xpath1()</c> evaluation.
@@ -66,7 +91,8 @@ public sealed class XIncludeOptions
     /// <summary>
     /// The resource resolver used to dereference <c>xi:include</c> targets. When
     /// <see langword="null"/>, a <see cref="LocalFileResourceResolver"/> configured with
-    /// <see cref="AllowRemote"/> is used.
+    /// <see cref="AllowRemote"/> is used, which reads no local file. To include local files, set
+    /// one that has <see cref="LocalFileResourceResolver.AllowedRoots"/>.
     /// </summary>
     public IXmlResourceResolver? Resolver { get; init; }
 }

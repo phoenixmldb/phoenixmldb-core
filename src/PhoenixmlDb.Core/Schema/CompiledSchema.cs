@@ -3,7 +3,10 @@ using System.Xml.Schema;
 namespace PhoenixmlDb.Core.Schema;
 
 /// <summary>One document of a compiled schema, and the version of it that was compiled.</summary>
-/// <param name="Uri">The absolute URI of the document.</param>
+/// <param name="Uri">
+/// The absolute URI of the document. It is made again from its <see cref="System.Uri.AbsoluteUri"/>,
+/// so its <see cref="System.Uri.OriginalString"/> can be spelled in another way than it was given.
+/// </param>
 /// <param name="Version">The token its <see cref="SchemaSource"/> or the gate gave for its content.</param>
 public readonly record struct SchemaDocumentVersion(Uri Uri, string Version);
 
@@ -34,7 +37,11 @@ public sealed class CompiledSchema
     /// </summary>
     public XmlSchemaSet SchemaSet { get; }
 
-    /// <summary>The documents the schema was asked for by.</summary>
+    /// <summary>
+    /// The documents the schema was asked for by, in the order they were given, with any that are
+    /// given twice. Each is made again from its <see cref="Uri.AbsoluteUri"/>, so its
+    /// <see cref="Uri.OriginalString"/> can be spelled in another way than it was given.
+    /// </summary>
     public IReadOnlyList<Uri> Roots { get; }
 
     /// <summary>
@@ -49,6 +56,12 @@ public sealed class CompiledSchema
 
     /// <summary>The request each document was read by, keyed by its absolute URI.</summary>
     internal IReadOnlyDictionary<string, SchemaDocumentRequest> Requests { get; }
+
+    /// <summary>
+    /// The absolute URIs of the documents a <see cref="SchemaSource"/> supplied; the gate opened
+    /// the others. Null when that was not recorded, and then a cache does not reuse the schema.
+    /// </summary>
+    internal IReadOnlySet<string>? SourceDocuments { get; init; }
 
     /// <summary>The <see cref="ISchemaAccessGate.Identity"/> of the gate its documents were read through.</summary>
     public string GateIdentity { get; }

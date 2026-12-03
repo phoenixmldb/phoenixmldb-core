@@ -11,8 +11,9 @@ namespace PhoenixmlDb.Core.Xml;
 /// <para>
 /// Implementations decide how (and whether) a given absolute <see cref="Uri"/> may be
 /// dereferenced. The default engine-provided implementation is
-/// <see cref="LocalFileResourceResolver"/>, which resolves <c>file:</c> URIs and blocks
-/// remote (e.g. <c>http:</c>/<c>https:</c>) URIs unless explicitly allowed. Hosts may supply
+/// <see cref="LocalFileResourceResolver"/>, which reads <c>file:</c> URIs only under the
+/// folders the host approves, and <c>http:</c>/<c>https:</c> URIs only if the host allows them.
+/// Hosts may supply
 /// their own implementation via <see cref="XIncludeOptions.Resolver"/> to add caching,
 /// sandboxing, or support for custom URI schemes.
 /// </para>
@@ -31,9 +32,10 @@ public interface IXmlResourceResolver
     /// resolving a relative <c>href</c> against the current xml:base before invoking this
     /// method, and treats the passed <paramref name="absolute"/> as the xml:base origin for
     /// content nested inside the resolved resource; this method does not report a
-    /// redirected/final URI back to the caller. Any path-traversal or sandboxing policy for
-    /// <c>file:</c>-scheme paths (e.g. restricting resolution to a directory allowlist) is
-    /// the caller/host's concern, not this interface's.
+    /// redirected/final URI back to the caller. The document chooses the URI, so an
+    /// implementation must itself decide what may be read and how much: for <c>file:</c> URIs,
+    /// by the file that is open and not only by its path. Only the number of requests is limited
+    /// for every implementation (<see cref="XIncludeOptions.MaxResourceRequests"/>).
     /// </remarks>
     XmlReader ResolveXml(Uri absolute);
 

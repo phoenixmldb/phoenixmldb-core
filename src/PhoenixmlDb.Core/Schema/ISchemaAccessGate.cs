@@ -24,10 +24,39 @@ public interface ISchemaAccessGate
 {
     /// <summary>
     /// Names the rules this gate applies, to keep the compiled schemas of differently configured
-    /// gates apart in a cache. It is not what protects a document: a cached schema is given to a
-    /// request only after that request's own gate has answered <see cref="GetVersionAsync"/> for
-    /// every document in it.
+    /// gates apart in a cache. It is not what protects a document. A cached schema is given to a
+    /// request only if the request supplies each document a <see cref="SchemaSource"/> supplied
+    /// when it was compiled, and its own gate object admits every other document: by opening it
+    /// for that compilation, or by its answers to <see cref="GetVersionAsync"/>. Within
+    /// <see cref="SchemaCacheOptions.CheckInterval"/> such an admission may be used again.
+    /// <see cref="Identity"/> must stay the same during a request, which can read it more than
+    /// once.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// All gates and sources used with one cache must mean the same content by the same URI and
+    /// version, whatever their identities, and by every accepted spelling of a URI that has one
+    /// <see cref="System.Uri.AbsoluteUri"/>. Each spelling must also have the same version. Use
+    /// separate caches where that is not so.
+    /// </para>
+    /// <para>
+    /// A root that no catalog maps is asked for as its caller spells it. One that a catalog maps
+    /// is asked for by the absolute URI it is mapped to, with the location as its caller spells
+    /// it. Every other document is asked for by its absolute URI.
+    /// </para>
+    /// <para>
+    /// An admission that may be used again is also used for another spelling of a root that finds
+    /// the same cached schema. The gate object is not asked about that spelling until the
+    /// admission can no longer be used. Where the rules go by the spelling, use a
+    /// <see cref="SchemaCacheOptions.CheckInterval"/> of zero, or a gate object for each request.
+    /// </para>
+    /// <para>
+    /// A gate can be called on another thread than the one that asks for the schema. Nothing is
+    /// promised about which one. It must not call the cache that is calling it and wait for the
+    /// answer, or wait for a lock that the cache's caller holds. The cache's limits do not prevent
+    /// a deadlock, and do not limit what a gate does.
+    /// </para>
+    /// </remarks>
     string Identity { get; }
 
     /// <summary>Opens the document, or refuses it.</summary>
@@ -41,6 +70,10 @@ public interface ISchemaAccessGate
     /// The current version token of the document, without its content: what
     /// <see cref="OpenAsync"/> would give as <see cref="SchemaDocumentContent.Version"/> now.
     /// </summary>
+    /// <remarks>
+    /// A cache that is given null compiles for the request alone, which asks
+    /// <see cref="OpenAsync"/>. An exception goes to the request, which does not compile then.
+    /// </remarks>
     /// <returns>The token, or null when the gate does not admit the document or it does not exist.</returns>
     ValueTask<string?> GetVersionAsync(SchemaDocumentRequest request, CancellationToken cancellationToken);
 }
@@ -48,8 +81,8 @@ public interface ISchemaAccessGate
 /// <summary>A schema document the layer needs to read.</summary>
 /// <param name="Uri">The absolute URI of the document.</param>
 /// <param name="Location">
-/// The location as it was written: the <c>schemaLocation</c> of the reference, or for a root the
-/// URI the caller gave.
+/// The location as it was written: the <c>schemaLocation</c> of the reference, the namespace of
+/// an import without one, or for a root the URI the caller gave, also where a catalog maps it.
 /// </param>
 /// <param name="Referrer">The document that refers to this one, or null for a root.</param>
 public readonly record struct SchemaDocumentRequest(Uri Uri, string Location, Uri? Referrer)
@@ -63,8 +96,9 @@ public sealed class SchemaDocumentContent
 {
     /// <param name="content">The document. The layer disposes it.</param>
     /// <param name="version">
-    /// A token that changes when the content does: for a file its size and modification time,
-    /// for an HTTP resource its ETag, for anything else a hash.
+    /// A token that must change when the content does, such as a hash, a version id or a strong
+    /// ETag. A file's size and modification time can serve where every change to the file
+    /// changes one of them.
     /// </param>
     public SchemaDocumentContent(Stream content, string version)
     {

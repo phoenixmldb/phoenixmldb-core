@@ -20,7 +20,7 @@ public enum XIncludeErrorKind
     MalformedFallback,
     /// <summary>A requested XInclude feature is not implemented in this build.</summary>
     Unsupported,
-    /// <summary>A resource-safety limit was exceeded (expansion depth, node budget, or xpath1 time).</summary>
+    /// <summary>A resource-safety limit was exceeded (expansion depth, node budget, resource requests or bytes, or xpath1 time).</summary>
     LimitExceeded,
 }
 
@@ -45,6 +45,12 @@ public class XIncludeException : Exception
 
     /// <summary>The category of this XInclude error.</summary>
     public XIncludeErrorKind Kind { get; }
+
+    /// <summary>
+    /// Set where the resource's URI must not be added to the message: it can have the host's base
+    /// path, which the document did not give.
+    /// </summary>
+    internal bool HidesTarget { get; init; }
 
     public XIncludeException(XIncludeErrorKind kind, bool isFatal, string message, Exception? inner = null)
         : base(message, inner)

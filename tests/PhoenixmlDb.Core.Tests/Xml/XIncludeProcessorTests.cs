@@ -17,7 +17,17 @@ public sealed class XIncludeProcessorTests : IDisposable
     // These tests check what xpath1() selects, not how fast. The default limit (5 s of wall time)
     // made them fail on a slow CI runner; the limit itself is tested in XPointerEvaluatorTests
     // with a deliberately slow expression and a 1 ms limit.
-    private static readonly XIncludeOptions NoXPathTimeLimit = new() { MaxXPathEvalMilliseconds = 600_000 };
+    private XIncludeOptions NoXPathTimeLimit => new()
+    {
+        Enabled = true,
+        Resolver = OwnFiles,
+        MaxXPathEvalMilliseconds = 600_000,
+    };
+
+    /// <summary>XInclude is on, and only this test's own directory may be read.</summary>
+    private XIncludeOptions OwnFilesOnly => new() { Enabled = true, Resolver = OwnFiles };
+
+    private LocalFileResourceResolver OwnFiles => new() { AllowedRoots = [_dir] };
 
     private const string XiNs = "http://www.w3.org/2001/XInclude";
 
@@ -61,7 +71,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             "<doc><chap><para>one</para>" +
             $"<xi:include href=\"a.xml\" xmlns:xi=\"{XiNs}\"/></chap></doc>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         result.SelectSingleNode("//item[.='two']").Should().NotBeNull();
         // The xi:include element itself must be gone.
@@ -79,7 +89,7 @@ public sealed class XIncludeProcessorTests : IDisposable
         var master = LoadMaster(
             $"<doc><chap><xi:include href=\"a.xml\" xmlns:xi=\"{XiNs}\"/></chap></doc>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         result.SelectSingleNode("//wrap/leaf[.='deep']").Should().NotBeNull();
         result.GetElementsByTagName("include", XiNs).Count.Should().Be(0);
@@ -95,7 +105,7 @@ public sealed class XIncludeProcessorTests : IDisposable
         var master = LoadMaster(
             $"<doc><xi:include href=\"a.xml\" xmlns:xi=\"{XiNs}\"/></doc>");
 
-        Action act = () => XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        Action act = () => XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         act.Should().Throw<XIncludeException>().Which.IsFatal.Should().BeTrue();
     }
@@ -108,7 +118,7 @@ public sealed class XIncludeProcessorTests : IDisposable
         var master = LoadMaster(
             $"<m xmlns:xi=\"{XiNs}\"><xi:include href=\"t.txt\" parse=\"text\"/></m>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         result.DocumentElement!.InnerText.Should().Be("a < b & c");
         result.GetElementsByTagName("include", XiNs).Count.Should().Be(0);
@@ -122,7 +132,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             $"<m xmlns:xi=\"{XiNs}\"><xi:include href=\"gone.txt\" parse=\"text\">" +
             "<xi:fallback>DEFAULT</xi:fallback></xi:include></m>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         result.DocumentElement!.InnerText.Should().Contain("DEFAULT");
     }
@@ -139,7 +149,7 @@ public sealed class XIncludeProcessorTests : IDisposable
 
         // Must throw fatally: were the fatal-rethrow filter dropped, the blocked remote would be
         // routed to RecoverWithFallback (fallback content spliced) and no exception would surface.
-        Action act = () => XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        Action act = () => XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         act.Should().Throw<XIncludeException>().Which.IsFatal.Should().BeTrue();
     }
@@ -156,7 +166,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             "<doc><xi:include xml:base=\"sub/\" href=\"a.xml\" " +
             $"xmlns:xi=\"{XiNs}\"/></doc>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         result.SelectSingleNode("//item[.='nested']").Should().NotBeNull();
         result.GetElementsByTagName("include", XiNs).Count.Should().Be(0);
@@ -174,7 +184,7 @@ public sealed class XIncludeProcessorTests : IDisposable
         var master = LoadMaster(
             $"<doc><xi:include href=\"a.xml\" xmlns:xi=\"{XiNs}\"/></doc>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         // The stamped attribute is xml:base with the canonical prefix.
         var item = (XmlElement)result.SelectSingleNode("//item")!;
@@ -202,7 +212,7 @@ public sealed class XIncludeProcessorTests : IDisposable
         var master = LoadMaster(
             $"<doc><xi:include href=\"a.xml#foo\" xmlns:xi=\"{XiNs}\"/></doc>");
 
-        Action act = () => XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        Action act = () => XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         act.Should().Throw<XIncludeException>().Which.IsFatal.Should().BeTrue();
     }
@@ -222,7 +232,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             "<doc><chap>" +
             $"<xi:include href=\"dir/data1.xml\" xmlns:xi=\"{XiNs}\"/></chap></doc>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         var para = result.SelectSingleNode("//para") as XmlElement;
         para.Should().NotBeNull();
@@ -249,7 +259,7 @@ public sealed class XIncludeProcessorTests : IDisposable
         var master = LoadMaster(
             $"<doc><xi:include href=\"dir/data.xml\" xmlns:xi=\"{XiNs}\"/></doc>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         var para = result.SelectSingleNode("//para") as XmlElement;
         para.Should().NotBeNull();
@@ -267,7 +277,7 @@ public sealed class XIncludeProcessorTests : IDisposable
         var master = LoadMaster(
             $"<doc><xi:include href=\"a.xml\" xmlns:xi=\"{XiNs}\"/></doc>");
 
-        Action act = () => XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        Action act = () => XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         var ex = act.Should().Throw<XIncludeException>().Which;
         ex.IsFatal.Should().BeTrue();
@@ -283,7 +293,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             "<doc xml:lang=\"en\"><chap>" +
             $"<xi:include href=\"dir/data1.xml\" xmlns:xi=\"{XiNs}\"/></chap></doc>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         var para = result.SelectSingleNode("//para") as XmlElement;
         para.Should().NotBeNull();
@@ -298,7 +308,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             $"<m xmlns:xi=\"{XiNs}\">" +
             "<xi:include href=\"nope.xml\"><xi:fallback><f>backup</f></xi:fallback></xi:include></m>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         result.SelectNodes("//f[.='backup']")!.Count.Should().Be(1);
         result.GetElementsByTagName("include", XiNs).Count.Should().Be(0);
@@ -312,7 +322,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             $"<m xmlns:xi=\"{XiNs}\">" +
             "<a/><xi:include href=\"nope.xml\"><xi:fallback/></xi:include><b/></m>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         // include gone; siblings intact and in order
         result.GetElementsByTagName("include", XiNs).Count.Should().Be(0);
@@ -332,7 +342,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             "<xi:include href=\"nope.xml\"><xi:fallback>" +
             $"<xi:include href=\"in.xml\"/></xi:fallback></xi:include></m>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         result.SelectNodes("//in[.='ok']")!.Count.Should().Be(1);
     }
@@ -350,7 +360,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             "<xi:include href=\"nope.xml\" xml:base=\"sub/\"><xi:fallback>" +
             "<xi:include href=\"in.xml\"/></xi:fallback></xi:include></m>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         result.SelectNodes("//in[.='ok']")!.Count.Should().Be(1);
     }
@@ -366,7 +376,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             $"<m xmlns:xi=\"{XiNs}\">" +
             "<xi:include href=\"real.xml\"><xi:fallback><oops/></xi:fallback></xi:include></m>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         result.SelectNodes("//real[.='here']")!.Count.Should().Be(1);
         result.GetElementsByTagName("fallback", XiNs).Count.Should().Be(0);
@@ -380,7 +390,7 @@ public sealed class XIncludeProcessorTests : IDisposable
         var master = LoadMaster(
             $"<m xmlns:xi=\"{XiNs}\"><xi:include href=\"nope.xml\"/></m>");
 
-        Action act = () => XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        Action act = () => XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         var ex = act.Should().Throw<XIncludeException>().Which;
         ex.IsFatal.Should().BeTrue();
@@ -395,7 +405,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             $"<m xmlns:xi=\"{XiNs}\">" +
             "<xi:include href=\"nope.xml\"><xi:fallback/><xi:fallback/></xi:include></m>");
 
-        Action act = () => XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        Action act = () => XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         act.Should().Throw<XIncludeException>().Which.Kind.Should().Be(XIncludeErrorKind.MalformedFallback);
     }
@@ -407,7 +417,7 @@ public sealed class XIncludeProcessorTests : IDisposable
         var masterUri = BaseFor("master.xml");
         var master = LoadMaster($"<m xmlns:xi=\"{XiNs}\"><xi:fallback/></m>");
 
-        Action act = () => XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        Action act = () => XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         act.Should().Throw<XIncludeException>().Which.Kind.Should().Be(XIncludeErrorKind.MalformedFallback);
     }
@@ -420,7 +430,7 @@ public sealed class XIncludeProcessorTests : IDisposable
         var master = LoadMaster(
             $"<m xmlns:xi=\"{XiNs}\"><xi:include href=\"parts.xml\" xpointer=\"element(/1/2)\"/></m>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         // Selected b, not the whole doc: <b>two</b> present, <a>/<c> absent.
         result.SelectNodes("//b[.='two']")!.Count.Should().Be(1);
@@ -437,7 +447,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             $"<m xmlns:xi=\"{XiNs}\"><xi:include href=\"parts.xml\" xpointer=\"element(/1/9)\">" +
             "<xi:fallback><fb>backup</fb></xi:fallback></xi:include></m>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         result.SelectNodes("//fb[.='backup']")!.Count.Should().Be(1);
     }
@@ -479,7 +489,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             $"<m xmlns:xi=\"{XiNs}\"><src><a xml:id='k'>picked</a></src>" +
             "<xi:include xpointer=\"k\"/></m>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         // The <a xml:id='k'> content is included at the xi:include position (now two copies of 'picked').
         result.SelectNodes("//a[.='picked']")!.Count.Should().Be(2);
@@ -502,19 +512,69 @@ public sealed class XIncludeProcessorTests : IDisposable
         act.Should().Throw<XIncludeException>().Which.Kind.Should().Be(XIncludeErrorKind.MalformedInclude);
     }
 
-    [Fact]
-    public void Xpointer_element_id_with_quote_is_fatal_not_uncaught()
+    /// <summary>The data of the element() part is not valid, so it selects nothing.</summary>
+    [Theory]
+    [InlineData("intro/0", false)]
+    [InlineData("intro/0", true)]
+    [InlineData("/1/x", false)]
+    [InlineData("/1/x", true)]
+    [InlineData("/+1", false)]
+    [InlineData("/+1", true)]
+    [InlineData("/2147483648", false)]
+    [InlineData("/2147483648", true)]
+    [InlineData("a'b/1", false)]
+    [InlineData("a'b/1", true)]
+    [InlineData("x' or 'a'='b", false)]
+    [InlineData("x' or 'a'='b", true)]
+    public void Xpointer_element_that_selects_nothing_uses_the_fallback(string data, bool sameDocument)
     {
-        // A quote in an element() id-root makes the internal xml:id XPath literal invalid; it must
-        // surface as a fatal XIncludeException, not an uncaught XPathException.
+        Write("parts.xml", "<doc xml:id='intro'><a/></doc>");
+        var masterUri = BaseFor("master.xml");
+        var href = sameDocument ? "" : "href=\"parts.xml\" ";
+        var master = LoadMaster(
+            $"<m xmlns:xi=\"{XiNs}\"><s xml:id='intro'><a/></s><xi:include {href}xpointer=\"element({data})\">" +
+            "<xi:fallback><fb>backup</fb></xi:fallback></xi:include></m>");
+
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
+
+        result.SelectNodes("/m/fb[.='backup']")!.Count.Should().Be(1);
+        result.GetElementsByTagName("include", XiNs).Count.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("a'b/1", false)]
+    [InlineData("a'b/1", true)]
+    [InlineData("/1/x", false)]
+    [InlineData("/1/x", true)]
+    public void Xpointer_element_that_is_not_valid_without_a_fallback_is_fatal_ResourceError(
+        string data, bool sameDocument)
+    {
         Write("parts.xml", "<doc><a/></doc>");
         var masterUri = BaseFor("master.xml");
+        var href = sameDocument ? "" : "href=\"parts.xml\" ";
         var master = LoadMaster(
-            $"<m xmlns:xi=\"{XiNs}\"><xi:include href=\"parts.xml\" xpointer=\"element(a'b/1)\"/></m>");
+            $"<m xmlns:xi=\"{XiNs}\"><xi:include {href}xpointer=\"element({data})\"/></m>");
 
-        var act = () => XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var act = () => XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
-        act.Should().Throw<XIncludeException>().Which.Kind.Should().Be(XIncludeErrorKind.MalformedInclude);
+        var ex = act.Should().Throw<XIncludeException>().Which;
+        ex.IsFatal.Should().BeTrue();
+        ex.Kind.Should().Be(XIncludeErrorKind.ResourceError);
+    }
+
+    [Fact]
+    public void Xpointer_part_after_an_element_that_is_not_valid_is_used_and_not_the_fallback()
+    {
+        Write("parts.xml", "<doc><a>one</a><b>two</b></doc>");
+        var masterUri = BaseFor("master.xml");
+        var master = LoadMaster(
+            $"<m xmlns:xi=\"{XiNs}\"><xi:include href=\"parts.xml\" xpointer=\"element(intro/0)element(/1/2)\">" +
+            "<xi:fallback><fb>backup</fb></xi:fallback></xi:include></m>");
+
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
+
+        result.SelectNodes("/m/b[.='two']")!.Count.Should().Be(1);
+        result.SelectNodes("//fb")!.Count.Should().Be(0);
     }
 
     [Fact]
@@ -527,7 +587,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             $"<src><box xml:id='b'><xi:include href='ext.xml'/></box></src>" +
             "<xi:include xpointer=\"b\"/></m>");
 
-        var result = XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var result = XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         // The same-document selection of <box> carried a nested include that must expand.
         result.SelectNodes("//ext[.='fromfile']")!.Count.Should().Be(2);
@@ -541,7 +601,7 @@ public sealed class XIncludeProcessorTests : IDisposable
         var master = LoadMaster(
             $"<m xml:id='root' xmlns:xi=\"{XiNs}\"><xi:include xpointer=\"root\"/></m>");
 
-        var act = () => XIncludeProcessor.Expand(master, masterUri, new XIncludeOptions());
+        var act = () => XIncludeProcessor.Expand(master, masterUri, OwnFilesOnly);
 
         act.Should().Throw<XIncludeException>().Which.Kind.Should().Be(XIncludeErrorKind.Cyclic);
     }
@@ -560,7 +620,7 @@ public sealed class XIncludeProcessorTests : IDisposable
             "<B xml:id='b'><xi:include xpointer=\"a\"/></B></m>");
 
         var act = () => XIncludeProcessor.Expand(
-            master, masterUri, new XIncludeOptions { MaxIncludeDepth = 8 });
+            master, masterUri, new XIncludeOptions { Enabled = true, MaxIncludeDepth = 8 });
 
         act.Should().Throw<XIncludeException>()
             .Which.Kind.Should().Be(XIncludeErrorKind.MaxDepthExceeded);

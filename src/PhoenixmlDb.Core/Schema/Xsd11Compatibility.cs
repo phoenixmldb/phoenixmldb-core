@@ -73,10 +73,13 @@ internal static class Xsd11Compatibility
 
     /// <summary>
     /// The document as a 1.0 processor is to see it, or the same array when nothing in it needs
-    /// rewriting. A document that is not well-formed is returned as it is, for the schema parser
-    /// to report.
+    /// rewriting. The caller has checked that the document is well-formed, and reports one that
+    /// is not. A document that still cannot be read here is returned as it is.
     /// </summary>
-    /// <param name="document">A schema document already checked for a document type declaration and for depth.</param>
+    /// <param name="document">
+    /// A schema document already checked: well-formed, with no document type declaration, and not
+    /// too deep.
+    /// </param>
     /// <param name="requiresXsd11">
     /// Why the document cannot be a schema for a 1.0 processor at all, or null: its
     /// <c>xs:schema</c> element excludes itself from version 1.0, or it uses an element only

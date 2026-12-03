@@ -148,10 +148,13 @@ jobs:
             10.0.x
             11.0.x
 
-      - name: Test
-        run: |
-          dotnet test tests/PhoenixmlDb.Core.Tests -c Release
-          dotnet test tests/PhoenixmlDb.Xdm.Tests -c Release
+      # One step per project: a Windows step takes its result from its last command only, so a
+      # second command in the same step would hide a failure of the first.
+      - name: Test Core
+        run: dotnet test tests/PhoenixmlDb.Core.Tests -c Release
+
+      - name: Test Xdm
+        run: dotnet test tests/PhoenixmlDb.Xdm.Tests -c Release
 
   publish:
     # `build` runs the test suites as one of its steps, so this DOES gate a release on tests —

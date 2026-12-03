@@ -328,7 +328,91 @@ public sealed class SchemaCacheTests
     {
         var gate = new TableGate(Table());
         var cache = Cache(Timeout.InfiniteTimeSpan);
-        cache.Get([RootUri], gate).Should().BeSameAs(cache.Get([RootUri, RootUri], gate));
+        cache.Get([RootUri], gate).Should().BeSameAs(cache.Get([RootUri], gate));
+        // A root that is given twice is another request, whose schema says so.
+        cache.Get([RootUri, RootUri], gate).Roots.Should().Equal(RootUri, RootUri);
+        cache.Count.Should().Be(2);
+    }
+
+    // ── what a gate is told, with the real compiler ──
+
+    /// <summary>A gate that keeps all that it is told, with the text of each URI.</summary>
+    private sealed class RecordingGate(Dictionary<string, (string Text, string Version)> documents) : ISchemaAccessGate
+    {
+        public List<(string Uri, string Location, string? Referrer)> Opened { get; } = [];
+        public List<(string Uri, string Location, string? Referrer)> Checked { get; } = [];
+        public string Identity => "recording";
+
+        private static (string, string, string?) Told(SchemaDocumentRequest request)
+            => (request.Uri.OriginalString, request.Location, request.Referrer?.OriginalString);
+
+        public ValueTask<SchemaDocumentContent?> OpenAsync(SchemaDocumentRequest request, CancellationToken cancellationToken)
+        {
+            Opened.Add(Told(request));
+            return new(documents.TryGetValue(request.Uri.AbsoluteUri, out var d)
+                ? new SchemaDocumentContent(new MemoryStream(System.Text.Encoding.UTF8.GetBytes(d.Text)), d.Version)
+                : null);
+        }
+
+        public ValueTask<string?> GetVersionAsync(SchemaDocumentRequest request, CancellationToken cancellationToken)
+        {
+            Checked.Add(Told(request));
+            return new(documents.TryGetValue(request.Uri.AbsoluteUri, out var d) ? d.Version : null);
+        }
+    }
+
+    private static async Task<SchemaCompileOptions> WithCatalogAsync(string name, Uri target)
+    {
+        var uri = new Uri("mem://test/catalog.xml");
+        return new SchemaCompileOptions
+        {
+            Catalog = await XmlCatalog.LoadAsync([uri], SchemaAccessGate.SuppliedOnly, [SchemaSource.FromText(
+                $"<catalog xmlns=\"urn:oasis:names:tc:entity:xmlns:xml:catalog\"><uri name=\"{name}\" uri=\"{target.AbsoluteUri}\"/></catalog>", uri)]),
+        };
+    }
+
+    [Fact]
+    public async Task A_mapped_root_is_asked_for_where_it_is_mapped_with_each_callers_own_location()
+    {
+        const string spelled = "mem://test/public.xsd";
+        const string other = "MEM://test/public.xsd";
+        var options = await WithCatalogAsync(spelled, RootUri);
+        var cache = Cache(TimeSpan.FromSeconds(30), new ManualTime());
+        var one = new RecordingGate(Table());
+        var two = new RecordingGate(Table());
+
+        var first = await cache.GetAsync([new Uri(spelled)], one, options: options);
+        (await cache.GetAsync([new Uri(other)], two, options: options)).Should().BeSameAs(first);
+
+        one.Opened.Should().Equal(
+            (RootUri.AbsoluteUri, spelled, null), (PartUri.AbsoluteUri, "part.xsd", RootUri.AbsoluteUri));
+        one.Checked.Should().BeEmpty();
+        two.Opened.Should().BeEmpty();
+        two.Checked.Should().Equal(
+            (RootUri.AbsoluteUri, other, null), (PartUri.AbsoluteUri, "part.xsd", RootUri.AbsoluteUri));
+        first.Roots.Select(r => r.OriginalString).Should().Equal(spelled);
+    }
+
+    /// <summary>The root is supplied, and the gate opens what it imports by its namespace alone.</summary>
+    [Fact]
+    public async Task An_imported_namespace_is_asked_for_by_its_name_and_a_supplied_root_is_not_asked_for()
+    {
+        const string importer = """
+            <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:i"><xs:import namespace="urn:m"/></xs:schema>
+            """;
+        var options = await WithCatalogAsync("urn:m", PartUri);
+        var cache = Cache(TimeSpan.FromSeconds(30), new ManualTime());
+        var one = new RecordingGate(new() { [PartUri.AbsoluteUri] = (Part, "1") });
+        var two = new RecordingGate(new() { [PartUri.AbsoluteUri] = (Part, "1") });
+        SchemaSource[] sources = [SchemaSource.FromText(importer, RootUri)];
+
+        var first = await cache.GetAsync([RootUri], one, sources, options);
+        (await cache.GetAsync([RootUri], two, sources, options)).Should().BeSameAs(first);
+
+        one.Opened.Should().Equal((PartUri.AbsoluteUri, "urn:m", RootUri.AbsoluteUri));
+        one.Checked.Should().BeEmpty();
+        two.Opened.Should().BeEmpty();
+        two.Checked.Should().Equal((PartUri.AbsoluteUri, "urn:m", RootUri.AbsoluteUri));
     }
 
     [Fact]

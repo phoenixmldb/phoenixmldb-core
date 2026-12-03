@@ -415,10 +415,17 @@ public abstract class XdmNode
     /// </returns>
     /// <remarks>
     /// <para>
-    /// This is a total order: <see cref="TreeOrdinal"/> is compared first (grouping nodes by their
-    /// originating tree via a store-global counter), then the nodes within a tree. It is the single
-    /// canonical comparison for all document-order sort, union, intersect, except, and
-    /// <c>&lt;&lt;</c>/<c>&gt;&gt;</c> sites.
+    /// <see cref="TreeOrdinal"/> is compared first (grouping nodes by their originating tree via a
+    /// store-global counter), then the nodes within a tree. It is the single canonical comparison
+    /// for all document-order sort, union, intersect, except, and <c>&lt;&lt;</c>/<c>&gt;&gt;</c>
+    /// sites.
+    /// </para>
+    /// <para>
+    /// This is a total order only for nodes whose stores meet the rules of
+    /// <see cref="IXdmDocumentOrder"/>. In particular, a node of another store, or a node with no
+    /// <see cref="Store"/>, must not have a tree ordinal of a store that implements that interface
+    /// when it can be compared with that store's nodes. Otherwise the comparisons can form a cycle,
+    /// and a sort can give a wrong order or fail.
     /// </para>
     /// <para>
     /// Within a tree, the ids decide: the parser gives them in document order. An update gives new
@@ -429,13 +436,14 @@ public abstract class XdmNode
     /// decide.
     /// </para>
     /// <para>
-    /// Why this is one total order when only some nodes are marked (a store that marks its own
-    /// nodes, <see cref="IXdmStoreMarksOrder"/>): the store's key of a node that it orders by a walk
-    /// is (its tree's root id, its place in the walk + 1); of every other node, (its id, 0). The
-    /// store keeps the rule that every node object whose id it orders is marked. So an unmarked
-    /// node has the key (id, 0), and a comparison of two unmarked nodes by id gives the same result
-    /// as a comparison of their keys. Every pair is then compared by key; keys are unique (ids are,
-    /// and the two kinds differ in the second part), so the order is total and transitive.
+    /// Why the order of one store's nodes is total when only some of them are marked (a store that
+    /// marks its own nodes, <see cref="IXdmStoreMarksOrder"/>): the store's key of a node that it
+    /// orders by a walk is (its tree's root id, its place in the walk + 1); of every other node,
+    /// (its id, 0). The store keeps the rule that every node object whose id it orders is marked.
+    /// So an unmarked node has the key (id, 0), and a comparison of two unmarked nodes by id gives
+    /// the same result as a comparison of their keys. Every pair of nodes of one store with one
+    /// tree ordinal is then compared by key; keys are unique (ids are, and the two kinds differ in
+    /// the second part), so their order is total and transitive.
     /// </para>
     /// </remarks>
     public static int CompareDocumentOrder(XdmNode a, XdmNode b)

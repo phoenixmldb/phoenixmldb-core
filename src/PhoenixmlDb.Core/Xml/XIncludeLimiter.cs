@@ -1,7 +1,8 @@
 namespace PhoenixmlDb.Core.Xml;
 
 /// <summary>
-/// Enforces XInclude expansion resource limits (descent depth, produced-node budget) and carries
+/// Enforces XInclude expansion resource limits (descent depth, produced-node budget, resources
+/// asked for and bytes read) and carries
 /// the <c>xpath1()</c> evaluation timeout. One instance is created per <see cref="XIncludeProcessor.Expand"/>
 /// call and threaded through every recursive path, so a bound cannot be silently skipped on one
 /// path (the root cause of the resource-safety audit findings). Single-threaded; not reusable.
@@ -10,13 +11,19 @@ internal sealed class XIncludeLimiter
 {
     private readonly int _maxDepth;       // <= 0 → unlimited
     private readonly long _maxNodes;      // <= 0 → unlimited
+    private readonly int _maxRequests;    // <= 0 → unlimited
+    private readonly long _maxBytes;      // <= 0 → unlimited
     private long _nodesConsumed;
+    private long _bytesConsumed;
+    private int _requests;
     private int _depth;
 
     public XIncludeLimiter(XIncludeOptions options)
     {
         _maxDepth = options.MaxExpansionDepth;
         _maxNodes = options.MaxExpandedNodes;
+        _maxRequests = options.MaxResourceRequests;
+        _maxBytes = options.MaxTotalResourceBytes;
         XPathTimeoutMs = options.MaxXPathEvalMilliseconds;
     }
 
@@ -52,6 +59,35 @@ internal sealed class XIncludeLimiter
         {
             throw new XIncludeException(XIncludeErrorKind.LimitExceeded, isFatal: true,
                 $"XInclude produced more than MaxExpandedNodes ({_maxNodes}) nodes.");
+        }
+    }
+
+    /// <summary>Counts one request to a resolver, before it is made; throws fatal <see cref="XIncludeErrorKind.LimitExceeded"/> past the cap.</summary>
+    public void CountResourceRequest()
+    {
+        if (_maxRequests <= 0) return;
+        if (_requests >= _maxRequests)
+        {
+            throw new XIncludeException(XIncludeErrorKind.LimitExceeded, isFatal: true,
+                $"XInclude asked for more than MaxResourceRequests ({_maxRequests}) resources.");
+        }
+
+        _requests++;
+    }
+
+    /// <summary>How many more bytes may be read from resources.</summary>
+    public long ResourceBytesLeft => _maxBytes > 0 ? Math.Max(0, _maxBytes - _bytesConsumed) : long.MaxValue;
+
+    /// <summary>Charges <paramref name="n"/> bytes read from a resource; throws fatal <see cref="XIncludeErrorKind.LimitExceeded"/> on breach.</summary>
+    public void ConsumeResourceBytes(int n)
+    {
+        if (_maxBytes <= 0) return;
+        var left = ResourceBytesLeft;
+        _bytesConsumed += Math.Min(n, left);
+        if (n > left)
+        {
+            throw new XIncludeException(XIncludeErrorKind.LimitExceeded, isFatal: true,
+                $"XInclude read more than MaxTotalResourceBytes ({_maxBytes}) bytes.");
         }
     }
 }

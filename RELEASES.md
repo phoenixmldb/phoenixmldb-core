@@ -1,5 +1,85 @@
 # Release History
 
+## 2.8.0 — 2026-12-03
+
+Minor: the public API adds members and removes none, so code that built against 2.7 still builds.
+Some defaults and results change. Read the first three items before you upgrade: XInclude reads
+no local file until you name the folders it may read, and an XInclude that is turned off is an
+error. The package now also targets net11.0, next to net8.0 and net10.0.
+
+- **XInclude reads local files only from folders you approve.**
+  `LocalFileResourceResolver.AllowedRoots` (new) lists the folders that local files may be read
+  from, with everything below them. It is empty by default, and then no local file is read: the
+  default resolver of `XIncludeOptions` includes no local file. To include local files, set
+  `XIncludeOptions.Resolver` to a `LocalFileResourceResolver` with `AllowedRoots`. A file is read
+  only when its path, with every link resolved, is under a root. On Windows, a root reached
+  through a link whose target contains `..` is not used. This can be checked on Linux (not
+  Android) and Windows; on other systems every local file is refused. `AllowRemote` allows only
+  `http:` and `https:` resources, never a file, and a `file:` URI that names another computer is
+  always refused.
+- **`XIncludeProcessor.Expand` throws `InvalidOperationException` when `XIncludeOptions.Enabled`
+  is `false`.** Before, `Expand` did not look at `Enabled` and expanded the document. Now it
+  throws before it changes or reads the document. Check `Enabled` before you call it.
+- **An XInclude error does not always name the resource.** When a local file cannot be read, or
+  its text cannot be decoded, and when a same-document reference selects no nodes, the message
+  does not contain the URI, which can include the host's base path. The error kind and the fatal
+  flag are as before.
+- **XInclude limits for a whole expansion.** `XIncludeOptions.MaxResourceRequests` (new, 1,024
+  by default) limits how many resources one `Expand` call asks its resolver for, at every level
+  and in `xi:fallback`, whether or not it gets them. `XIncludeOptions.MaxTotalResourceBytes` (new,
+  128 MiB by default) limits how many bytes `LocalFileResourceResolver` reads in all for one call.
+  `LocalFileResourceResolver.MaxResourceBytes` is 64 MiB by default; with the option of the same
+  name on `XIncludeOptions`, the lower of the two applies. Passing a limit is fatal
+  (`XIncludeErrorKind.LimitExceeded`). A value of 0 or less means no limit.
+- **`accept` and `accept-language` on `xi:include` may contain only the characters U+0020 to
+  U+007E** (XInclude 1.1, section 3.1). Any other character is a fatal `MalformedInclude` error,
+  found before any resource is read; `xi:fallback` does not apply. The message names the
+  attribute, not its value.
+- **XPointer `xmlns()` parts follow the grammar** `NCName S? '=' S? EscapedNamespaceName`. A part
+  that does not match binds nothing and is ignored, as are parts for the `xml` and `xmlns`
+  prefixes or namespaces. The namespace name is not trimmed, and an empty one binds the prefix to
+  no namespace. `element()` data is checked before it is used.
+- **Schema cache limits.** `SchemaCacheOptions` has three new options: `MaxConcurrentCompilations`
+  (4 by default), `MaxWaitingRequests` (256) and `MaxWaitTime` (30 seconds). A request that would
+  pass one of them fails with the new `SchemaCacheBusyException`. That exception says nothing
+  about the schema, and the same request may succeed later. The constructor checks the ranges
+  that the options document.
+- **A cached schema is given to a request only when that request may have it.** The request must
+  supply the same `SchemaSource` documents that were supplied when the schema was compiled, and
+  its own gate must admit every other document, by opening it or through its versions. Within
+  `CheckInterval` an admission can be used again. Otherwise the request compiles for itself, and
+  that result is not cached. Requests that arrive together share one compilation. A failure or a
+  cancellation is not shared: each waiting request then compiles for itself. A schema in the cache
+  is replaced only when a new compilation succeeds.
+- **Schema addresses are checked and written in one form.** A schema or catalog address that
+  cannot be made again from its own absolute URI is refused with `SchemaCompilationException`.
+  Documents whose addresses are equal as a `Uri` but whose content differs make the compilation
+  fail. `CompiledSchema.Roots` and `SchemaDocumentVersion.Uri` hold the normalized URI, so its
+  `OriginalString` can differ from the spelling you gave. An address that a catalog chooses is used
+  or fails; nothing else is tried.
+- **Schema limits count what is asked for.** `MaxDocuments` counts each address once, before it
+  is read, whether or not it can be read. `MaxTotalBytes` counts every byte that a stream returns,
+  also from a document that is then refused. Not-well-formed schema documents are reported when
+  they are read, with the same rule for roots and other documents.
+- **XML catalogs read each file once per load**, whether it is reached through `nextCatalog`,
+  delegation or both, and a catalog that names itself or delegates to itself ends.
+  `XmlCatalog.MaxCatalogFiles` counts the files reached through delegation too. The string form of
+  `XmlCatalog.Identity` changed, so do not compare it with one stored by an earlier version.
+- **A node names the store that holds it.** `XdmNode.Store` (new) and `IXdmNodeStore` (new) say
+  which store assigned a node's ids. `AttachStore` sets it once; attaching a node to a second
+  store throws. `NamespaceId.XQueryLocal` (14) is reserved for the XQuery local-functions
+  namespace.
+- **Document order after an update.** A store can implement `IXdmDocumentOrder` (new) to give the
+  order of a tree that an update changed. `XdmNode.CompareDocumentOrder` asks it for two nodes of
+  that store with the same tree ordinal; otherwise the ids decide, as before. The order is total
+  only when stores follow the rules of `IXdmDocumentOrder`. In particular, a node of another store,
+  or a node with no store, must not have a tree ordinal of such a store when it can be compared
+  with that store's nodes.
+- **Deep documents.** `XmlDocumentParser` and `XmlSerializer` keep their open elements in a stack
+  of their own, so the depth of a document no longer depends on the thread's stack. Node ids,
+  order and output are unchanged.
+- **net11.0.** The package targets net8.0, net10.0 and net11.0, and builds with SDK 11.
+
 ## 2.7.0 — 2026-11-20
 
 Minor because the public API adds members and marks two obsolete. Nothing is removed, and code that

@@ -405,37 +405,20 @@ public sealed class SchemaCompilerTests : IDisposable
         gate.Requests.Should().BeEmpty();
     }
 
-    /// <summary>A stream that says it holds far more than any limit, and counts what is taken from it.</summary>
-    private sealed class EndlessStream : Stream
+    [Theory]
+    [InlineData(10, 100, "*larger than the limit of 10 bytes*")]
+    [InlineData(100, 10, "*come to more than the limit of 10 bytes*")]
+    public async Task At_most_one_byte_more_than_a_limit_is_read_and_nothing_after_it(long document, long total, string message)
     {
-        public long Taken { get; private set; }
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => long.MaxValue;
-        public override long Position { get => Taken; set => throw new NotSupportedException(); }
-        public override void Flush() { }
-        public override int Read(byte[] buffer, int offset, int count)
-        {
-            Array.Fill(buffer, (byte)' ', offset, count);
-            Taken += count;
-            return count;
-        }
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-    }
-
-    [Fact]
-    public async Task No_more_than_the_document_limit_is_taken_from_a_stream()
-    {
-        var endless = new EndlessStream();
-        var options = new SchemaCompileOptions { MaxDocumentBytes = 100_000 };
-        var act = async () => await SchemaCompiler.CompileAsync([RootUri], SchemaAccessGate.SuppliedOnly,
-            [SchemaSource.FromStore(RootUri, _ => new ValueTask<Stream>(endless), "1")], options);
-        (await act.Should().ThrowAsync<SchemaCompilationException>()).WithMessage("*larger than the limit of 100000 bytes*");
-        // One read past the limit at most, never the stream's claimed length.
-        endless.Taken.Should().BeLessThan(100_000 + 2 * 81920);
+        using var stream = new CountingStream(30);
+        var options = new SchemaCompileOptions { MaxDocumentBytes = document, MaxTotalBytes = total };
+        var gate = new RecordingGate(new() { [PartUri.AbsoluteUri] = "" });
+        var act = async () => await SchemaCompiler.CompileAsync([RootUri, PartUri], gate,
+            [SchemaSource.FromStore(RootUri, _ => new ValueTask<Stream>(stream), "1")], options);
+        (await act.Should().ThrowAsync<SchemaCompilationException>().WithMessage(message))
+            .Which.Diagnostics.Should().ContainSingle();
+        stream.Taken.Should().Be(11);
+        gate.Requests.Should().BeEmpty("nothing is opened after a document that is too large");
     }
 
     [Fact]
@@ -480,5 +463,649 @@ public sealed class SchemaCompilerTests : IDisposable
         // on the file that was opened.
         FluentActions.Invoking(() => SchemaCompiler.Compile([new Uri(main)],
             SchemaAccessGate.LocalFiles(Path.Combine(_dir, "in"), Path.Combine(_dir, "out")))).Should().NotThrow();
+    }
+
+    // ── documents that are not well-formed ──
+
+    private static string Including(params string[] locations)
+        => "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:m\">\n"
+            + string.Concat(locations.Select(l => $"<xs:include schemaLocation=\"{l}\"/>")) + "</xs:schema>";
+
+    /// <summary>Nothing uses the document, so only the document itself can make this fail.</summary>
+    [Fact]
+    public void A_document_that_is_referred_to_and_is_not_well_formed_fails_the_compilation()
+    {
+        // It refers to another document before it ends, which is not read.
+        const string unfinished = "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' targetNamespace='urn:m'>\n<xs:include schemaLocation='more.xsd'/>";
+        var gate = new RecordingGate(new() { [RootUri.AbsoluteUri] = Including("part.xsd", "./part.xsd"), [PartUri.AbsoluteUri] = unfinished });
+
+        var act = () => SchemaCompiler.Compile([RootUri], gate);
+
+        var error = act.Should().Throw<SchemaCompilationException>().Which.Diagnostics.Should().ContainSingle().Which;
+        error.Severity.Should().Be(SchemaSeverity.Error);
+        error.SourceUri.Should().Be(PartUri.AbsoluteUri);
+        error.Line.Should().Be(2);
+        error.Column.Should().BeGreaterThan(0);
+        gate.Requests.Select(r => r.Uri).Should().Equal(RootUri, PartUri);
+        // What reads the documents without compiling them has the same rule.
+        FluentActions.Invoking(() => SchemaCompiler.Read([RootUri], gate)).Should().Throw<SchemaCompilationException>()
+            .Which.Diagnostics.Should().ContainSingle().Which.SourceUri.Should().Be(PartUri.AbsoluteUri);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_root_that_is_not_well_formed_is_one_error_whether_or_not_it_is_referred_to(bool referredTo)
+    {
+        Uri[] roots = referredTo ? [RootUri, PartUri] : [PartUri];
+        var act = () => SchemaCompiler.Compile(roots, SchemaAccessGate.SuppliedOnly,
+            [SchemaSource.FromText(Including("part.xsd"), RootUri), SchemaSource.FromText("<xs:schema", PartUri)]);
+        act.Should().Throw<SchemaCompilationException>()
+            .Which.Diagnostics.Should().ContainSingle().Which.SourceUri.Should().Be(PartUri.AbsoluteUri);
+    }
+
+    // ── catalogs, addresses and limits ──
+
+    private static readonly Uri CatalogUri = new("mem://test/catalog.xml");
+
+    private static SchemaCompileOptions WithCatalog(string entries) => new()
+    {
+        Catalog = XmlCatalog.Load([CatalogUri], SchemaAccessGate.SuppliedOnly, [SchemaSource.FromText(
+            $"<catalog xmlns=\"urn:oasis:names:tc:entity:xmlns:xml:catalog\">{entries}</catalog>", CatalogUri)]),
+    };
+
+    [Fact]
+    public void An_imported_namespace_whose_document_is_not_well_formed_fails_the_compilation()
+    {
+        const string importer = """
+            <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:i"><xs:import namespace="urn:a"/></xs:schema>
+            """;
+        var act = () => SchemaCompiler.Compile([RootUri], SchemaAccessGate.SuppliedOnly,
+            [SchemaSource.FromText(importer, RootUri), SchemaSource.FromText("<xs:schema", PartUri)],
+            WithCatalog($"<uri name=\"urn:a\" uri=\"{PartUri.AbsoluteUri}\"/>"));
+        act.Should().Throw<SchemaCompilationException>()
+            .Which.Diagnostics.Should().ContainSingle().Which.SourceUri.Should().Be(PartUri.AbsoluteUri);
+    }
+
+    [Fact]
+    public void Where_the_catalog_chooses_what_is_not_a_uri_nothing_else_is_tried()
+    {
+        const string location = "urn:r://[";
+        Uri.TryCreate("mem://[", UriKind.Absolute, out _).Should().BeFalse("the test needs a rewrite that makes no URI");
+        var gate = new RecordingGate(new() { [RootUri.AbsoluteUri] = Including(location), [PartUri.AbsoluteUri] = Part });
+        var options = WithCatalog("<rewriteURI uriStartString=\"urn:r:\" rewritePrefix=\"mem:\"/>"
+            + $"<system systemId=\"{location}\" uri=\"{PartUri.AbsoluteUri}\"/>");
+        options.Catalog!.ResolveUri(location).Should().Be(PartUri);
+
+        var act = () => SchemaCompiler.Compile([RootUri], gate, options: options);
+
+        var error = act.Should().Throw<SchemaCompilationException>().Which.Diagnostics.Should().ContainSingle().Which;
+        error.Message.Should().Be("The XML catalog gives an address that is not a URI.");
+        error.SourceUri.Should().Be(RootUri.AbsoluteUri);
+        gate.Requests.Should().ContainSingle();
+    }
+
+    /// <summary>An address that is a file, whose path changes when it is made again. Nothing is opened.</summary>
+    [Fact]
+    public void An_address_that_cannot_be_made_again_is_refused_and_not_named()
+    {
+        var root = new Uri("file:///t/main.xsd");
+        Uri.TryCreate(root, "//b.xsd", out var edge).Should().BeTrue();
+        if (SchemaUri.Canonical(edge!) is not null)
+        {
+            OperatingSystem.IsLinux().Should().BeFalse("this address has no canonical form on Linux");
+            return;
+        }
+
+        var child = () => SchemaCompiler.Compile([root], SchemaAccessGate.SuppliedOnly, [SchemaSource.FromText(Including("//b.xsd"), root)]);
+        var error = child.Should().Throw<SchemaCompilationException>().Which.Diagnostics.Should().ContainSingle().Which;
+        error.Message.Should().Be(SchemaUri.RefusedMessage);
+        error.SourceUri.Should().Be(root.AbsoluteUri);
+
+        // A root, even where the catalog maps it to an address that can be used, and a source
+        // that nothing refers to.
+        var mapped = WithCatalog($"<uri name=\"{edge!.AbsoluteUri}\" uri=\"{RootUri.AbsoluteUri}\"/>");
+        SchemaSource[] plain = [SchemaSource.FromText(Alone, RootUri)];
+        var asRoot = () => SchemaCompiler.Compile([edge], SchemaAccessGate.SuppliedOnly, plain, mapped);
+        var asSource = () => SchemaCompiler.Compile([RootUri], SchemaAccessGate.SuppliedOnly, [.. plain, SchemaSource.FromText(Alone, edge)]);
+        foreach (var refused in new[] { asRoot, asSource })
+        {
+            error = refused.Should().Throw<SchemaCompilationException>().Which.Diagnostics.Should().ContainSingle().Which;
+            error.Message.Should().Be(SchemaUri.RefusedMessage);
+            error.SourceUri.Should().BeNull();
+        }
+    }
+
+    [Fact]
+    public void The_roots_keep_their_order_and_number_and_have_their_canonical_form()
+    {
+        var alone = new Uri("MEM://test/other/alone.xsd");
+        var schema = SchemaCompiler.Compile([alone, RootUri, alone], SchemaAccessGate.SuppliedOnly,
+            [SchemaSource.FromText(Main, RootUri), SchemaSource.FromText(Part, PartUri), SchemaSource.FromText(Alone, alone)]);
+        schema.Roots.Select(r => r.OriginalString).Should()
+            .Equal(alone.AbsoluteUri, RootUri.AbsoluteUri, alone.AbsoluteUri);
+        schema.Documents.Should().HaveCount(3);
+        schema.SourceDocuments.Should().BeEquivalentTo([alone.AbsoluteUri, RootUri.AbsoluteUri, PartUri.AbsoluteUri]);
+    }
+
+    [Fact]
+    public void Documents_are_counted_before_they_are_read()
+    {
+        Dictionary<string, string> admitted = new()
+        {
+            [RootUri.AbsoluteUri] = Including("part.xsd", "./part.xsd", "other.xsd"),
+            [PartUri.AbsoluteUri] = Including(),
+            ["mem://test/schemas/other.xsd"] = Including(),
+        };
+        var gate = new RecordingGate(admitted);
+        FluentActions.Invoking(() => SchemaCompiler.Compile([RootUri], gate, options: new SchemaCompileOptions { MaxDocuments = 2 }))
+            .Should().Throw<SchemaCompilationException>()
+            .Which.Diagnostics.Should().ContainSingle().Which.Message.Should().Contain("more than 2 documents");
+        gate.Requests.Should().ContainSingle();
+
+        SchemaCompiler.Compile([RootUri], new RecordingGate(admitted), options: new SchemaCompileOptions { MaxDocuments = 3 })
+            .Documents.Should().HaveCount(3);
+    }
+
+    /// <summary>Short text only: the test gives the closure an allowance that is nearly nothing.</summary>
+    [Fact]
+    public async Task The_links_of_a_schema_take_from_one_allowance_and_a_repeated_link_does_not()
+    {
+        var root = new Uri("mem://test/" + new string('a', 200) + "/main.xsd");
+
+        async Task<SchemaCompiler.Closure> ReadAsync(string[] locations)
+        {
+            var gate = new RecordingGate(new() { [root.AbsoluteUri] = Including(locations) });
+            var closure = new SchemaCompiler.Closure(gate, null, SchemaCompileOptions.Default, new AddressAllowance(0));
+            await closure.ReadAsync([root], SchemaCompiler.CanonicalRoots([root]), default);
+            gate.Requests.Should().HaveCount(closure.Errors.Exists(e => e.Message == AddressAllowance.LimitMessage) ? 1 : 2);
+            return closure;
+        }
+
+        var many = await ReadAsync([.. Enumerable.Range(10, 40).Select(i => i.ToString(System.Globalization.CultureInfo.InvariantCulture))]);
+        many.Errors.Should().ContainSingle().Which.Should().Be(new SchemaDiagnostic(SchemaSeverity.Error, AddressAllowance.LimitMessage));
+
+        // The one document they all name is not available, which is the only error.
+        var repeated = await ReadAsync([.. Enumerable.Repeat("10", 40)]);
+        repeated.Errors.Should().ContainSingle().Which.Message.Should().Contain("'10' is not available");
+    }
+
+    /// <summary>A space in the address of a document is still encoded where it is the base of a reference.</summary>
+    [Fact]
+    public void A_reference_resolves_against_the_encoded_address_of_the_document_it_is_in()
+    {
+        var part = new Uri("mem://test/schemas/a%20b%2Fc/part.xsd");
+        var size = new Uri(part, "size.xsd");
+        var schema = SchemaCompiler.Compile([RootUri], SchemaAccessGate.SuppliedOnly,
+        [
+            SchemaSource.FromText(Main.Replace("part.xsd", "a%20b%2Fc/part.xsd", StringComparison.Ordinal), RootUri),
+            SchemaSource.FromText(Including("size.xsd"), part),
+            SchemaSource.FromText(Part, size),
+        ]);
+        schema.Documents.Select(d => d.Uri.AbsoluteUri).Should().Equal(RootUri.AbsoluteUri, part.AbsoluteUri, size.AbsoluteUri);
+        IsValid(schema, "<n xmlns='urn:m'>12</n>").Should().BeFalse();
+    }
+
+    /// <summary>A warning that carries no other exception is still a warning.</summary>
+    [Fact]
+    public void An_include_with_an_empty_location_is_still_a_warning()
+    {
+        const string text = """
+            <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:e">
+              <xs:include schemaLocation=""/>
+              <xs:element name="e" type="xs:string"/>
+            </xs:schema>
+            """;
+        var gate = new RecordingGate(new() { [RootUri.AbsoluteUri] = text });
+
+        var schema = SchemaCompiler.Compile([RootUri], gate);
+
+        schema.Warnings.Should().ContainSingle().Which.Severity.Should().Be(SchemaSeverity.Warning);
+        gate.Requests.Should().ContainSingle();
+    }
+
+    // ── addresses that are equal as a Uri ──
+
+    private static readonly Uri PartAlias = new("mem://test/schemas/part.xsd#x");
+
+    /// <summary>Two addresses that the tests need to be equal, with different text, and to be accepted.</summary>
+    private static void AssertEqualAddresses(Uri one, Uri two)
+    {
+        Assert.True(one.Equals(two) || two.Equals(one));
+        Assert.NotEqual(one.AbsoluteUri, two.AbsoluteUri);
+        Assert.NotNull(SchemaUri.Canonical(one));
+        Assert.NotNull(SchemaUri.Canonical(two));
+    }
+
+    private static async Task<SchemaCompiler.Closure> ClosureAsync(Uri[] roots, SchemaSource[] sources,
+        SchemaCompileOptions? options = null)
+    {
+        var closure = new SchemaCompiler.Closure(SchemaAccessGate.SuppliedOnly, sources, options ?? SchemaCompileOptions.Default);
+        await closure.ReadAsync(roots, SchemaCompiler.CanonicalRoots(roots), default);
+        closure.Errors.Should().BeEmpty();
+        return closure;
+    }
+
+    private static IEnumerable<string> Text(IEnumerable<Uri> uris) => uris.Select(u => u.AbsoluteUri);
+
+    private static void AssertNotTheSame(Uri[] roots, SchemaSource[] sources, SchemaCompileOptions? options = null)
+    {
+        Action[] loads =
+        [
+            () => SchemaCompiler.Compile(roots, SchemaAccessGate.SuppliedOnly, sources, options),
+            () => SchemaCompiler.Read(roots, SchemaAccessGate.SuppliedOnly, sources, options),
+        ];
+        foreach (var load in loads)
+            load.Should().Throw<SchemaCompilationException>().Which.Diagnostics.Should().ContainSingle().Which.Should()
+                .Be(new SchemaDiagnostic(SchemaSeverity.Error, SchemaCompiler.Closure.EqualAddressesMessage));
+    }
+
+    [Fact]
+    public async Task Links_to_equal_addresses_give_the_compiler_one_document()
+    {
+        AssertEqualAddresses(PartUri, PartAlias);
+        SchemaSource[] sources =
+        [
+            SchemaSource.FromText(Main.Replace("""<xs:include schemaLocation="part.xsd"/>""",
+                """<xs:include schemaLocation="part.xsd"/><xs:include schemaLocation="part.xsd#x"/>""", StringComparison.Ordinal), RootUri),
+            SchemaSource.FromText(Part, PartUri),
+            SchemaSource.FromText(Part, PartAlias),
+        ];
+        var closure = await ClosureAsync([RootUri], sources);
+        Assert.Equal(PartUri.AbsoluteUri, closure.Resolved(RootUri, "part.xsd")!.AbsoluteUri);
+        Assert.Equal(PartUri.AbsoluteUri, closure.Resolved(RootUri, "part.xsd#x")!.AbsoluteUri);
+
+        var schema = await SchemaCompiler.CompileAsync([RootUri], SchemaAccessGate.SuppliedOnly, sources);
+        Assert.Equal([RootUri.AbsoluteUri, PartUri.AbsoluteUri, PartAlias.AbsoluteUri], Text(schema.Documents.Select(d => d.Uri)));
+        IsValid(schema, "<n xmlns='urn:m'>8</n>").Should().BeTrue();
+        IsValid(schema, "<n xmlns='urn:m'>12</n>").Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Roots_with_equal_addresses_give_the_compiler_one_document()
+    {
+        AssertEqualAddresses(PartUri, PartAlias);
+        SchemaSource[] sources = [SchemaSource.FromText(Part, PartUri), SchemaSource.FromText(Part, PartAlias)];
+        var closure = await ClosureAsync([PartAlias, PartUri], sources);
+        Assert.Equal([PartAlias.AbsoluteUri, PartAlias.AbsoluteUri], Text(closure.MappedRoots));
+
+        var schema = await SchemaCompiler.CompileAsync([PartAlias, PartUri], SchemaAccessGate.SuppliedOnly, sources);
+        Assert.Equal([PartAlias.AbsoluteUri, PartUri.AbsoluteUri], Text(schema.Roots));
+        Assert.Equal([PartAlias.AbsoluteUri, PartUri.AbsoluteUri], Text(schema.Documents.Select(d => d.Uri)));
+    }
+
+    [Fact]
+    public async Task An_imported_namespace_with_an_equal_address_gives_the_compiler_one_document()
+    {
+        AssertEqualAddresses(PartUri, PartAlias);
+        const string importer = """
+            <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:i">
+              <xs:import namespace="urn:m" schemaLocation="part.xsd"/>
+              <xs:import namespace="urn:m"/>
+            </xs:schema>
+            """;
+        var closure = await ClosureAsync([RootUri],
+            [SchemaSource.FromText(importer, RootUri), SchemaSource.FromText(Part, PartUri), SchemaSource.FromText(Part, PartAlias)],
+            WithCatalog($"<uri name=\"urn:m\" uri=\"{PartAlias.AbsoluteUri}\"/>"));
+        Assert.Equal([PartUri.AbsoluteUri], Text(closure.ImportedByNamespace));
+        Assert.Equal(3, closure.Documents.Count);
+    }
+
+    /// <summary>Fixed text, which is supplied. No file is opened.</summary>
+    [Fact]
+    public async Task Windows_paths_that_differ_in_letter_case_are_equal_addresses()
+    {
+        var one = new Uri("file:///C:/t/part.xsd");
+        var two = new Uri("file:///C:/T/part.xsd");
+        AssertEqualAddresses(one, two);
+        var closure = await ClosureAsync([one, two], [SchemaSource.FromText(Part, one), SchemaSource.FromText(Part, two)]);
+        Assert.Equal([one.AbsoluteUri, one.AbsoluteUri], Text(closure.MappedRoots));
+        AssertNotTheSame([one, two], [SchemaSource.FromText(Part, one), SchemaSource.FromText(Alone, two)]);
+    }
+
+    [Fact]
+    public async Task Other_paths_that_differ_in_letter_case_are_different_addresses()
+    {
+        var one = new Uri("file:///t/part.xsd");
+        var two = new Uri("file:///T/part.xsd");
+        Assert.False(one.Equals(two) || two.Equals(one));
+        var closure = await ClosureAsync([one, two], [SchemaSource.FromText(Part, one), SchemaSource.FromText(Alone, two)]);
+        Assert.Equal([one.AbsoluteUri, two.AbsoluteUri], Text(closure.MappedRoots));
+    }
+
+    [Fact]
+    public void Documents_of_equal_addresses_must_have_the_same_content()
+    {
+        AssertEqualAddresses(PartUri, PartAlias);
+        AssertNotTheSame([PartUri, PartAlias], [SchemaSource.FromText(Part, PartUri), SchemaSource.FromText(Alone, PartAlias)]);
+    }
+
+    // Two addresses that differ only in the user name. Both are supplied, and nothing is fetched.
+    private static readonly Uri FirstUser = new("http://one@example.invalid/a.xsd");
+    private static readonly Uri SecondUser = new("http://two@example.invalid/a.xsd");
+
+    /// <summary>The content of all four documents is the same in pairs. Only what the links lead to differs.</summary>
+    [Fact]
+    public void Links_in_documents_of_equal_addresses_must_lead_to_the_same_documents()
+    {
+        AssertEqualAddresses(FirstUser, SecondUser);
+        var first = new Uri("mem://test/first.xsd");
+        var second = new Uri("mem://test/second.xsd");
+        AssertNotTheSame([FirstUser, SecondUser],
+            [
+                SchemaSource.FromText(Including("b.xsd"), FirstUser),
+                SchemaSource.FromText(Including("b.xsd"), SecondUser),
+                SchemaSource.FromText(Including(), first),
+                SchemaSource.FromText(Including(), second),
+            ],
+            WithCatalog($"<uri name=\"http://one@example.invalid/b.xsd\" uri=\"{first.AbsoluteUri}\"/>"
+                + $"<uri name=\"http://two@example.invalid/b.xsd\" uri=\"{second.AbsoluteUri}\"/>"));
+    }
+
+    [Fact]
+    public async Task Equal_addresses_in_a_cycle_give_the_compiler_one_cycle()
+    {
+        AssertEqualAddresses(FirstUser, SecondUser);
+        var firstOther = new Uri(FirstUser, "b.xsd");
+        var secondOther = new Uri(SecondUser, "b.xsd");
+        AssertEqualAddresses(firstOther, secondOther);
+        SchemaSource[] sources =
+        [
+            SchemaSource.FromText(Including("b.xsd"), FirstUser),
+            SchemaSource.FromText(Including("b.xsd"), SecondUser),
+            SchemaSource.FromText(Including("a.xsd"), firstOther),
+            SchemaSource.FromText(Including("a.xsd"), secondOther),
+        ];
+        var closure = await ClosureAsync([FirstUser, SecondUser], sources);
+        foreach (var uri in new[] { FirstUser, SecondUser })
+            Assert.Equal(firstOther.AbsoluteUri, closure.Resolved(uri, "b.xsd")!.AbsoluteUri);
+        foreach (var uri in new[] { firstOther, secondOther })
+            Assert.Equal(FirstUser.AbsoluteUri, closure.Resolved(uri, "a.xsd")!.AbsoluteUri);
+        Assert.Equal(4, closure.Documents.Count);
+        (await SchemaCompiler.CompileAsync([FirstUser, SecondUser], SchemaAccessGate.SuppliedOnly, sources))
+            .Documents.Should().HaveCount(4);
+    }
+
+    /// <summary>Whatever the result of one spelling is, that of two is the same.</summary>
+    [Fact]
+    public void An_include_and_a_redefinition_of_equal_addresses_are_like_those_of_one_address()
+    {
+        AssertEqualAddresses(PartUri, PartAlias);
+        static string Result(string redefined)
+        {
+            var main = $"""
+                <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:m" xmlns="urn:m" elementFormDefault="qualified">
+                  <xs:include schemaLocation="part.xsd"/>
+                  <xs:redefine schemaLocation="{redefined}">
+                    <xs:simpleType name="size"><xs:restriction base="size"><xs:maxInclusive value="5"/></xs:restriction></xs:simpleType>
+                  </xs:redefine>
+                  <xs:element name="n" type="size"/>
+                </xs:schema>
+                """;
+            try
+            {
+                var schema = SchemaCompiler.Compile([RootUri], SchemaAccessGate.SuppliedOnly,
+                    [SchemaSource.FromText(main, RootUri), SchemaSource.FromText(Part, PartUri), SchemaSource.FromText(Part, PartAlias)]);
+                return string.Join("\n", schema.Warnings.Select(w => $"{w.Severity} {w.Message}")
+                    .Append($"{IsValid(schema, "<n xmlns='urn:m'>5</n>")} {IsValid(schema, "<n xmlns='urn:m'>8</n>")}"));
+            }
+            catch (SchemaCompilationException ex)
+            {
+                return string.Join("\n", ex.Diagnostics.Select(d => $"{d.Severity} {d.Message}"));
+            }
+        }
+
+        Assert.Equal(Result("part.xsd"), Result("part.xsd#x"));
+    }
+
+    /// <summary>The included document has no namespace, and takes that of the document that includes it.</summary>
+    [Fact]
+    public void Included_documents_without_a_namespace_can_have_equal_addresses()
+    {
+        AssertEqualAddresses(PartUri, PartAlias);
+        const string part = """
+            <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:simpleType name="size"><xs:restriction base="xs:integer"><xs:maxInclusive value="9"/></xs:restriction></xs:simpleType>
+            </xs:schema>
+            """;
+        var schema = SchemaCompiler.Compile([RootUri], SchemaAccessGate.SuppliedOnly,
+        [
+            SchemaSource.FromText(Main.Replace("""<xs:include schemaLocation="part.xsd"/>""",
+                """<xs:include schemaLocation="part.xsd"/><xs:include schemaLocation="part.xsd#x"/>""", StringComparison.Ordinal), RootUri),
+            SchemaSource.FromText(part, PartUri),
+            SchemaSource.FromText(part, PartAlias),
+        ]);
+        schema.Documents.Should().HaveCount(3);
+        IsValid(schema, "<n xmlns='urn:m'>8</n>").Should().BeTrue();
+        IsValid(schema, "<n xmlns='urn:m'>12</n>").Should().BeFalse();
+    }
+
+    /// <summary>A limit on a length in characters makes the compiler process the documents again.</summary>
+    [Fact]
+    public void Documents_of_equal_addresses_can_be_processed_again()
+    {
+        AssertEqualAddresses(PartUri, PartAlias);
+        const string part = """
+            <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:m" xmlns="urn:m">
+              <xs:simpleType name="size"><xs:restriction base="xs:string"><xs:maxLength value="2"/></xs:restriction></xs:simpleType>
+            </xs:schema>
+            """;
+        var schema = SchemaCompiler.Compile([RootUri], SchemaAccessGate.SuppliedOnly,
+        [
+            SchemaSource.FromText(Main.Replace("""<xs:include schemaLocation="part.xsd"/>""",
+                """<xs:include schemaLocation="part.xsd"/><xs:include schemaLocation="part.xsd#x"/>""", StringComparison.Ordinal), RootUri),
+            SchemaSource.FromText(part, PartUri),
+            SchemaSource.FromText(part, PartAlias),
+        ]);
+        schema.Documents.Should().HaveCount(3);
+        // Two characters, each of which is two UTF-16 code units.
+        IsValid(schema, "<n xmlns='urn:m'>😀😀</n>").Should().BeTrue();
+        IsValid(schema, "<n xmlns='urn:m'>abc</n>").Should().BeFalse();
+    }
+
+    /// <summary>Both roots, and what each of them redefines, are equal in pairs, and the new definition is the one in use.</summary>
+    [Fact]
+    public void Documents_of_equal_addresses_can_redefine_documents_of_equal_addresses()
+    {
+        AssertEqualAddresses(FirstUser, SecondUser);
+        const string main = """
+            <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:m" xmlns="urn:m" elementFormDefault="qualified">
+              <xs:redefine schemaLocation="part.xsd">
+                <xs:simpleType name="size"><xs:restriction base="size"><xs:maxInclusive value="5"/></xs:restriction></xs:simpleType>
+              </xs:redefine>
+              <xs:element name="n" type="size"/>
+            </xs:schema>
+            """;
+        var schema = SchemaCompiler.Compile([FirstUser, SecondUser], SchemaAccessGate.SuppliedOnly,
+        [
+            SchemaSource.FromText(main, FirstUser),
+            SchemaSource.FromText(main, SecondUser),
+            SchemaSource.FromText(Part, new Uri(FirstUser, "part.xsd")),
+            SchemaSource.FromText(Part, new Uri(SecondUser, "part.xsd")),
+        ]);
+        schema.Documents.Should().HaveCount(4);
+        IsValid(schema, "<n xmlns='urn:m'>5</n>").Should().BeTrue();
+        IsValid(schema, "<n xmlns='urn:m'>8</n>").Should().BeFalse();
+    }
+
+    // ── what a catalog chooses and what is referred to ──
+
+    /// <summary>The catalog is at a file address, against which its target has no canonical form. Nothing is opened for it.</summary>
+    [Theory]
+    [InlineData("root")]
+    [InlineData("link")]
+    [InlineData("namespace")]
+    public void A_target_of_the_catalog_that_cannot_be_made_again_is_refused_and_not_named(string how)
+    {
+        var catalogUri = new Uri("file:///t/catalog.xml");
+        Uri.TryCreate(catalogUri, "//b.xsd", out var edge).Should().BeTrue();
+        if (SchemaUri.Canonical(edge!) is not null)
+        {
+            OperatingSystem.IsLinux().Should().BeFalse("this address has no canonical form on Linux");
+            return;
+        }
+        var (name, text) = how switch
+        {
+            "root" => (RootUri.AbsoluteUri, Alone),
+            "link" => ("part.xsd", Including("part.xsd")),
+            _ => ("urn:a", """
+                <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:i"><xs:import namespace="urn:a"/></xs:schema>
+                """),
+        };
+        var catalog = XmlCatalog.Load([catalogUri], SchemaAccessGate.SuppliedOnly, [SchemaSource.FromText(
+            $"<catalog xmlns=\"urn:oasis:names:tc:entity:xmlns:xml:catalog\"><uri name=\"{name}\" uri=\"//b.xsd\"/></catalog>", catalogUri)]);
+        // The gate would give every document, also the one that is next to the root.
+        var gate = new RecordingGate(new()
+        {
+            [RootUri.AbsoluteUri] = text,
+            [PartUri.AbsoluteUri] = Part,
+            [edge!.AbsoluteUri] = Part,
+        });
+
+        var act = () => SchemaCompiler.Compile([RootUri], gate, options: new SchemaCompileOptions { Catalog = catalog });
+
+        var thrown = act.Should().Throw<SchemaCompilationException>().Which;
+        thrown.Message.Should().NotContain("b.xsd");
+        thrown.Diagnostics.Should().ContainSingle().Which.Should().Be(new SchemaDiagnostic(SchemaSeverity.Error,
+            SchemaUri.RefusedMessage, how == "root" ? null : RootUri.AbsoluteUri));
+        gate.Requests.Select(r => r.Uri.AbsoluteUri).Should().Equal(how == "root" ? [] : new[] { RootUri.AbsoluteUri });
+    }
+
+    [Theory]
+    [InlineData("""<xs:redefine schemaLocation="part.xsd"/>""")]
+    [InlineData("""<xs:import namespace="urn:p" schemaLocation="part.xsd"/>""")]
+    public void A_document_that_is_redefined_or_imported_and_is_not_well_formed_fails_the_compilation(string reference)
+    {
+        var root = $"<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:m\">{reference}</xs:schema>";
+        var act = () => SchemaCompiler.Compile([RootUri], SchemaAccessGate.SuppliedOnly,
+            [SchemaSource.FromText(root, RootUri), SchemaSource.FromText("<xs:schema", PartUri)]);
+        act.Should().Throw<SchemaCompilationException>()
+            .Which.Diagnostics.Should().ContainSingle().Which.SourceUri.Should().Be(PartUri.AbsoluteUri);
+    }
+
+    /// <summary>Nothing uses the document, so only the document itself can make this fail.</summary>
+    [Fact]
+    public void A_document_that_is_referred_to_and_is_not_a_schema_fails_the_compilation()
+    {
+        var act = () => SchemaCompiler.Compile([RootUri], SchemaAccessGate.SuppliedOnly,
+            [SchemaSource.FromText(Including("part.xsd"), RootUri), SchemaSource.FromText("<x/>", PartUri)]);
+        act.Should().Throw<SchemaCompilationException>()
+            .Which.Diagnostics.Should().Contain(d => d.Severity == SchemaSeverity.Error);
+    }
+
+    [Fact]
+    public async Task The_stream_of_a_document_is_closed()
+    {
+        using var stream = new CountingStream(System.Text.Encoding.UTF8.GetBytes(Alone));
+        await SchemaCompiler.CompileAsync([RootUri], SchemaAccessGate.SuppliedOnly,
+            [SchemaSource.FromStore(RootUri, _ => new ValueTask<Stream>(stream), "1")]);
+        stream.Closed.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task An_exception_where_a_stream_is_closed_takes_the_place_of_the_size_error()
+    {
+        var failure = new IOException("closing");
+        using var stream = new CountingStream(30) { Closing = () => throw failure };
+        var act = async () => await SchemaCompiler.CompileAsync([RootUri], SchemaAccessGate.SuppliedOnly,
+            [SchemaSource.FromStore(RootUri, _ => new ValueTask<Stream>(stream), "1")],
+            new SchemaCompileOptions { MaxDocumentBytes = 10 });
+        (await act.Should().ThrowAsync<IOException>()).Which.Should().BeSameAs(failure);
+    }
+
+    // ── documents that are added to a set ──
+
+    [Fact]
+    public void Documents_are_added_to_a_set_that_is_not_compiled()
+    {
+        var set = new XmlSchemaSet();
+        var refused = SchemaCompiler.Read([RootUri], SchemaAccessGate.SuppliedOnly,
+            [SchemaSource.FromText(Main, RootUri), SchemaSource.FromText(Part, PartUri)]).AddTo(set, "urn:m");
+        refused.Should().BeEmpty();
+        set.Contains("urn:m").Should().BeTrue();
+        set.IsCompiled.Should().BeFalse();
+        set.Compile();
+        set.GlobalElements.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public void A_well_formed_document_that_is_not_a_schema_is_not_added_to_a_set()
+    {
+        var documents = SchemaCompiler.Read([RootUri], SchemaAccessGate.SuppliedOnly, [SchemaSource.FromText("<x/>", RootUri)]);
+        FluentActions.Invoking(() => documents.AddTo(new XmlSchemaSet(), null)).Should().Throw<XmlSchemaException>();
+    }
+
+    // ── what the schema compiler is given ──
+
+    private static async Task<(SchemaCompiler.LoadedOnlyResolver Resolver, XmlSchemaSet Set)> ResolverAsync()
+    {
+        var closure = new SchemaCompiler.Closure(SchemaAccessGate.SuppliedOnly,
+            [SchemaSource.FromText(Main, RootUri), SchemaSource.FromText(Part, PartUri)], SchemaCompileOptions.Default);
+        await closure.ReadAsync([RootUri], SchemaCompiler.CanonicalRoots([RootUri]), default);
+        closure.Errors.Should().BeEmpty();
+        var set = new XmlSchemaSet();
+        return (new SchemaCompiler.LoadedOnlyResolver(closure, set), set);
+    }
+
+    [Fact]
+    public async Task A_link_that_was_read_gives_its_document_as_a_reader_with_its_address()
+    {
+        var (resolver, set) = await ResolverAsync();
+        var uri = resolver.ResolveUri(RootUri, "part.xsd");
+        uri.Should().BeSameAs(resolver.ResolveUri(RootUri, "part.xsd"));
+#pragma warning disable CA1849 // this is the method the schema compiler calls; the resolver has no asynchronous one
+        using var reader = (XmlReader)resolver.GetEntity(uri, null, null)!;
+#pragma warning restore CA1849
+        reader.BaseURI.Should().Be(PartUri.AbsoluteUri);
+        reader.NameTable.Should().BeSameAs(set.NameTable);
+        resolver.NotLoaded.Should().BeEmpty();
+        resolver.Run(() => { });
+    }
+
+    [Fact]
+    public async Task What_was_not_read_is_refused_and_the_first_refusal_is_kept()
+    {
+        var (resolver, _) = await ResolverAsync();
+        Action[] refused =
+        [
+            () => resolver.ResolveUri(RootUri, "./part.xsd"), // another way to write it, which no document has
+            () => resolver.ResolveUri(null, "part.xsd"),
+            () => resolver.ResolveUri(RootUri, null),
+            () => resolver.GetEntity(new Uri("mem://test/unknown.xsd"), null, null),
+        ];
+        foreach (var act in refused)
+        {
+            act.Should().Throw<XmlException>().WithMessage(SchemaCompiler.LoadedOnlyResolver.NotLoadedMessage);
+            resolver.NotLoaded.Should().ContainSingle().Which.Should()
+                .Be(new SchemaDiagnostic(SchemaSeverity.Error, SchemaCompiler.LoadedOnlyResolver.NotLoadedMessage));
+        }
+        // A refusal is not an exception to throw again.
+        resolver.Run(() => { });
+    }
+
+    [Fact]
+    public async Task Any_other_exception_is_thrown_after_the_step_whatever_the_step_does()
+    {
+        var (resolver, _) = await ResolverAsync();
+        Exception? kept = null;
+        void Fail()
+        {
+            try
+            {
+                resolver.GetEntity(null!, null, null);
+            }
+            catch (ArgumentNullException ex)
+            {
+                kept = ex;
+            }
+        }
+
+        FluentActions.Invoking(() => resolver.Run(Fail)).Should().Throw<ArgumentNullException>().Which.Should().BeSameAs(kept);
+        FluentActions.Invoking(() => resolver.Run(() => throw new InvalidOperationException("the step")))
+            .Should().Throw<ArgumentNullException>();
+
+        var (other, _) = await ResolverAsync();
+        FluentActions.Invoking(() => other.Run(() => throw new InvalidOperationException("the step")))
+            .Should().Throw<InvalidOperationException>();
     }
 }
