@@ -84,6 +84,9 @@ internal static partial class SchemaPatternGuard
                 case var facets when FacetsType is not null && FacetsType.IsInstanceOfType(facets):
                     if (PatternsField?.GetValue(facets) is not IList list)
                         break;
+                    // The list System.Xml reads is not written: a check that holds it keeps every
+                    // pattern it had. A new list takes its place with one reference write.
+                    IList? swapped = null;
                     for (var i = 0; i < list.Count; i++)
                     {
                         if (list[i] is not Regex regex)
@@ -93,8 +96,11 @@ internal static partial class SchemaPatternGuard
                             continue;
                         if (!replacements.TryGetValue(regex, out var bounded))
                             replacements[regex] = bounded = new Regex(regex.ToString(), regex.Options, timeout);
-                        list[i] = bounded;
+                        swapped ??= CopyOf(list);
+                        swapped[i] = bounded;
                     }
+                    if (swapped is not null)
+                        PatternsField.SetValue(facets, swapped);
                     break;
                 // A list's item type and a union's member types: reached through the schema
                 // objects as well, but a datatype derived from one keeps its own reference.
@@ -112,6 +118,17 @@ internal static partial class SchemaPatternGuard
             }
         }
         return patterns;
+    }
+
+    /// <summary>A new list of the same type as <paramref name="list"/>, with the same items.</summary>
+    private static IList CopyOf(IList list)
+    {
+        if (list is Array array)
+            return (IList)array.Clone();
+        var copy = (IList)Activator.CreateInstance(list.GetType())!;
+        foreach (var item in list)
+            copy.Add(item);
+        return copy;
     }
 
     /// <summary>

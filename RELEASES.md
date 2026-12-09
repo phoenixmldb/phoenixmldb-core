@@ -1,5 +1,17 @@
 # Release History
 
+## 2.8.1 — 2026-12-09
+
+Patch: the public API does not change.
+
+- **`XmlSerializer` writes a carriage return in text as `&#xD;`.** Before, a carriage return in
+  text was written as a line feed, so the text changed when the output was parsed again. A
+  carriage return followed by a line feed is written as `&#xD;` and a line feed. Attribute
+  values are written as before. Fixes #65.
+- **Bounding the pattern facets of a schema builds a new list.** When Core bounds the regular
+  expressions of a schema's pattern facets, it now builds a new list of patterns and puts it in
+  place in one step. A validation that already reads the old list keeps it unchanged.
+
 ## 2.8.0 — 2026-12-03
 
 Minor: the public API adds members and removes none, so code that built against 2.7 still builds.

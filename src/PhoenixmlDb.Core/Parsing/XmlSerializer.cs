@@ -78,7 +78,9 @@ public sealed class XmlSerializer
             // NewLineChars defaults to Environment.NewLine, so indented output was CRLF on
             // Windows and LF elsewhere: the same document serialized to different bytes per OS.
             // Same fix as phoenixmldb-xslt#249 and phoenixmldb-xquery#142.
-            NewLineHandling = NewLineHandling.Replace,
+            // Entitize, not Replace: Replace wrote a carriage return in text as a line feed,
+            // so the text changed when the output was parsed again.
+            NewLineHandling = NewLineHandling.Entitize,
             NewLineChars = "\n",
         };
     }
