@@ -16,8 +16,15 @@ env:
   DOTNET_NOLOGO: true
 
 jobs:
+  # Linux runner choice. A pull request from a fork always runs on a GitHub-hosted runner
+  # (ubuntu-latest). All other events (push, tag, schedule, manual run, a call from another
+  # workflow, and a pull request from a branch in this repository) use the runner labels in the
+  # repository variable LINUX_RUNS_ON, as a JSON array. When LINUX_RUNS_ON is not set, every
+  # event uses ubuntu-latest. The form `fork-pr && 'ubuntu-latest' || fromJSON(...)` is safe:
+  # `a && b || c` gives c only when b is false, and 'ubuntu-latest' is a non-empty string, so it
+  # is true. Windows and macOS jobs stay on GitHub-hosted runners.
   build:
-    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || fromJSON(vars.LINUX_RUNS_ON || '"ubuntu-latest"') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || fromJSON(vars.LINUX_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,17 +51,17 @@ jobs:
           echo "Building version $VERSION (ref ${GITHUB_REF_NAME}, type ${GITHUB_REF_TYPE})"
 
       - name: Restore
-        run: dotnet restore src/PhoenixmlDb.Core
+        run: dotnet restore src/PhoenixmlDb.Core -p:EnableAppHostPackDownload=true
 
       - name: Build
         env:
           BUILD_VERSION: ${{ steps.version.outputs.version }}
-        run: dotnet build src/PhoenixmlDb.Core -c Release --no-restore -p:Version="$BUILD_VERSION"
+        run: dotnet build src/PhoenixmlDb.Core -c Release --no-restore -p:Version="$BUILD_VERSION" -p:EnableAppHostPackDownload=true
 
       - name: Test
         run: |
-          dotnet test tests/PhoenixmlDb.Core.Tests -c Release
-          dotnet test tests/PhoenixmlDb.Xdm.Tests -c Release
+          dotnet test tests/PhoenixmlDb.Core.Tests -c Release -p:EnableAppHostPackDownload=true
+          dotnet test tests/PhoenixmlDb.Xdm.Tests -c Release -p:EnableAppHostPackDownload=true
 
       - name: Extract release notes for this version
         id: notes
@@ -102,7 +109,7 @@ jobs:
   # projects build net8.0;net10.0 alone (Directory.Build.props adds net11.0 only on SDK 11). It proves
   # those builds need nothing from SDK 11, and that a host still on SDK 10 can build.
   build-sdk10:
-    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || fromJSON(vars.LINUX_RUNS_ON || '"ubuntu-latest"') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || fromJSON(vars.LINUX_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -125,12 +132,12 @@ jobs:
 
       - name: Build
         run: |
-          dotnet build src/PhoenixmlDb.Core -c Release
+          dotnet build src/PhoenixmlDb.Core -c Release -p:EnableAppHostPackDownload=true
 
       - name: Test
         run: |
-          dotnet test tests/PhoenixmlDb.Core.Tests -c Release
-          dotnet test tests/PhoenixmlDb.Xdm.Tests -c Release
+          dotnet test tests/PhoenixmlDb.Core.Tests -c Release -p:EnableAppHostPackDownload=true
+          dotnet test tests/PhoenixmlDb.Xdm.Tests -c Release -p:EnableAppHostPackDownload=true
 
   # The serializer wrote Environment.NewLine (CRLF on Windows) when indenting, and nothing ran
   # this suite on Windows, so a whole class of per-OS byte differences could not fail CI. Same
@@ -164,7 +171,7 @@ jobs:
     # breaking the workflow file. Two repos, two shapes.
     needs: [build, test-windows, build-sdk10]
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || fromJSON(vars.LINUX_RUNS_ON || '"ubuntu-latest"') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || fromJSON(vars.LINUX_RUNS_ON || '"ubuntu-latest"') }}
     permissions:
       contents: read
       id-token: write
