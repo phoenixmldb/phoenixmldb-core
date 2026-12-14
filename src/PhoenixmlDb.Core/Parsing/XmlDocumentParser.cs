@@ -62,6 +62,8 @@ public sealed class XmlDocumentParser
     // text child with a non-whitespace character (mixed content). See PrescanMixedContent.
     private List<bool>? _mixedContent;
     private int _elementOrdinal;
+    // The DTD the reader read (an internal IDtdInfo), for attribute types; see DtdAttributeTypes.
+    private object? _dtdInfo;
 
     /// <summary>
     /// Appends a node to the flat node list and the id index in lockstep.
@@ -119,6 +121,28 @@ public sealed class XmlDocumentParser
     }
 
     /// <summary>
+    /// Whether the parser can read the types that DTD attribute-list declarations give attributes,
+    /// on this runtime.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// System.Xml has no public member for these types, so the parser reads them through internal
+    /// members of System.Xml. This is <see langword="true"/> when every one of those members was
+    /// found with the shape the parser expects.
+    /// </para>
+    /// <para>
+    /// When it is <see langword="false"/>, the parser does not mark <c>ID</c>, <c>IDREF</c> and
+    /// <c>IDREFS</c> attributes from attribute-list declarations, so <c>fn:id</c> and
+    /// <c>fn:idref</c> do not find them. The first parse of a document with a DTD then writes one
+    /// warning through <see cref="System.Diagnostics.Trace"/>, starting with
+    /// <c>PHOENIXMLDB_DTD_ID_REFLECTION</c>. A host should check this flag at startup and warn
+    /// through its own logger, because <see cref="System.Diagnostics.Trace"/> output is not seen
+    /// unless a listener is added.
+    /// </para>
+    /// </remarks>
+    public static bool DtdAttributeTypesAvailable => DtdAttributeTypes.Default.Problem is null;
+
+    /// <summary>
     /// Names the type annotation for a schema type the validating reader reports on an element
     /// or attribute (for a union, the member type that matched). Returning <see langword="null"/>
     /// leaves the default: the type's own qualified name, or no annotation when it has none.
@@ -169,7 +193,7 @@ public sealed class XmlDocumentParser
     {
         var settings = new XmlReaderSettings
         {
-            // Whitespace is always read; ParseElement decides what to strip (phoenixml#130).
+            // Whitespace is always read; ParseElement decides what to strip.
             IgnoreWhitespace = false,
             IgnoreComments = false,
             IgnoreProcessingInstructions = false,
@@ -205,7 +229,7 @@ public sealed class XmlDocumentParser
         }
         var settings = new XmlReaderSettings
         {
-            // Whitespace is always read; ParseElement decides what to strip (phoenixml#130).
+            // Whitespace is always read; ParseElement decides what to strip.
             IgnoreWhitespace = false,
             IgnoreComments = false,
             IgnoreProcessingInstructions = false,
@@ -249,7 +273,7 @@ public sealed class XmlDocumentParser
         }
         var settings = new XmlReaderSettings
         {
-            // Whitespace is always read; ParseElement decides what to strip (phoenixml#130).
+            // Whitespace is always read; ParseElement decides what to strip.
             IgnoreWhitespace = false,
             IgnoreComments = false,
             IgnoreProcessingInstructions = false,
@@ -269,6 +293,7 @@ public sealed class XmlDocumentParser
     private ParseResult ParseInternal(XmlReader reader, string? documentUri)
     {
         _elementOrdinal = 0;
+        _dtdInfo = null;
         var lineInfo = reader as System.Xml.IXmlLineInfo;
         var documentNodeId = AllocateNodeId();
         var documentChildren = new List<NodeId>();
@@ -278,6 +303,12 @@ public sealed class XmlDocumentParser
         {
             switch (reader.NodeType)
             {
+                case XmlNodeType.DocumentType:
+                    // The attribute-list declarations give attributes their types, also for
+                    // elements the DTD does not declare (see ParseAttribute).
+                    _dtdInfo = DtdAttributeTypes.Default.GetDtdInfo(reader);
+                    break;
+
                 case XmlNodeType.Element:
                     var elementId = ParseElement(reader, null, lineInfo);
                     documentChildren.Add(elementId);
@@ -340,7 +371,7 @@ public sealed class XmlDocumentParser
     /// recursive form used about 1.4 KB of stack per level, so how deep a document could be
     /// depended on the stack of the thread that parsed it (710 levels on a 1 MB stack), and past
     /// that it stopped with InsufficientExecutionStackException. The nodes, their ids and order,
-    /// text and whitespace (phoenixml#130), line info and namespaces are what the recursive form
+    /// text and whitespace, line info and namespaces are what the recursive form
     /// gave: each element is opened (its id, attributes and namespace declarations), filled and
     /// closed (built and added) at the same points as before.
     /// </remarks>
@@ -467,8 +498,7 @@ public sealed class XmlDocumentParser
             // content (indentation between elements). Whitespace in mixed content (an element
             // that also has non-whitespace text) and under xml:space="preserve" (XML 1.0
             // §2.10) is data, and is kept. XmlReaderSettings.IgnoreWhitespace dropped every
-            // whitespace-only span: <p>a <b>b</b> <i>c</i></p> read back as "a bc"
-            // (phoenixml#130).
+            // whitespace-only span: <p>a <b>b</b> <i>c</i></p> read back as "a bc".
             if (_runBuilder is { Length: > 0 }
                 && !(RunStrippable && !parser._preserveWhitespace && !MixedContent && IsXmlWhitespace(_runBuilder)))
                 Children.Add(parser.CreateTextNode(_runBuilder.ToString(), NodeId, _runLine, _runCol));
@@ -539,6 +569,10 @@ public sealed class XmlDocumentParser
 
         if (reader.HasAttributes)
         {
+            // The DTD's attribute-list declaration for this element, when the DTD has one.
+            var dtdAttributeList = _dtdInfo is null
+                ? null
+                : DtdAttributeTypes.Default.LookupAttributeList(_dtdInfo, localName, prefix ?? "");
             reader.MoveToFirstAttribute();
             do
             {
@@ -553,7 +587,7 @@ public sealed class XmlDocumentParser
                 else
                 {
                     // Regular attribute
-                    var attrId = ParseAttribute(reader, nodeId, lineInfo);
+                    var attrId = ParseAttribute(reader, nodeId, lineInfo, dtdAttributeList);
                     attributes.Add(attrId);
                 }
             } while (reader.MoveToNextAttribute());
@@ -659,7 +693,15 @@ public sealed class XmlDocumentParser
         return sb.ToString();
     }
 
-    private NodeId ParseAttribute(XmlReader reader, NodeId parentId, System.Xml.IXmlLineInfo? lineInfo)
+    /// <summary>The internal <c>SchemaType</c> property of a validating reader type, or null.</summary>
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2070:DynamicallyAccessedMembers",
+        Justification = DtdAttributeTypes.TrimJustification)]
+    private static System.Reflection.PropertyInfo? ReaderSchemaTypeProperty(Type readerType) =>
+        readerType.GetProperty("SchemaType",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public |
+            System.Reflection.BindingFlags.NonPublic);
+
+    private NodeId ParseAttribute(XmlReader reader, NodeId parentId, System.Xml.IXmlLineInfo? lineInfo, object? dtdAttributeList)
     {
         // Position is already on this attribute (after MoveToFirstAttribute / MoveToNextAttribute).
         var sourceLine = lineInfo?.HasLineInfo() == true ? lineInfo.LineNumber : 0;
@@ -697,20 +739,22 @@ public sealed class XmlDocumentParser
             // on XmlValidatingReaderImpl, which returns an XmlSchemaDatatype with TokenizedType.
             // Cache per-reader-type because DTD and XSD validation use different internal types.
             var readerType = reader.GetType();
-            var schemaTypeProp = _readerSchemaTypeProperties.GetOrAdd(readerType, static t =>
-                t.GetProperty("SchemaType",
-                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public |
-                    System.Reflection.BindingFlags.NonPublic));
+            var schemaTypeProp = _readerSchemaTypeProperties.GetOrAdd(readerType, ReaderSchemaTypeProperty);
 
+            System.Xml.XmlTokenizedType? tokenizedType = null;
             if (schemaTypeProp?.GetValue(reader) is System.Xml.Schema.XmlSchemaDatatype datatype)
-            {
-                if (!isId && datatype.TokenizedType == System.Xml.XmlTokenizedType.ID)
-                    isId = true;
+                tokenizedType = datatype.TokenizedType;
+            // The validating reader types an attribute only when the DTD declares its element.
+            // XML 1.0 section 3.3 gives the declared type without one, so read the attribute-list
+            // declaration itself.
+            else if (dtdAttributeList is not null)
+                tokenizedType = DtdAttributeTypes.Default.LookupAttributeType(dtdAttributeList, prefix ?? "", localName);
 
-                if (datatype.TokenizedType == System.Xml.XmlTokenizedType.IDREF ||
-                    datatype.TokenizedType == System.Xml.XmlTokenizedType.IDREFS)
-                    isIdRef = true;
-            }
+            if (!isId && tokenizedType == System.Xml.XmlTokenizedType.ID)
+                isId = true;
+
+            if (tokenizedType is System.Xml.XmlTokenizedType.IDREF or System.Xml.XmlTokenizedType.IDREFS)
+                isIdRef = true;
         }
 
         // Pull the attribute's schema type for TypeAnnotation: the governing type, for a union

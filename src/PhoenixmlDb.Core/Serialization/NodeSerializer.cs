@@ -92,6 +92,7 @@ public static class NodeSerializer
         if (elem.Children.Count > 0) flags |= NodeFlags.HasChildren;
         if (elem.NamespaceDeclarations.Count > 0) flags |= NodeFlags.HasNamespaceDecls;
         if (elem.Prefix is not null) flags |= NodeFlags.HasPrefix;
+        if (elem.IsIdContent) flags |= NodeFlags.ElementIsIdContent;
 
         buffer[pos++] = (byte)flags;
 
@@ -150,6 +151,8 @@ public static class NodeSerializer
         if (attr.Parent.HasValue) flags |= NodeFlags.HasParent;
         if (attr.Namespace != NamespaceId.None) flags |= NodeFlags.HasNamespace;
         if (attr.Prefix is not null) flags |= NodeFlags.HasPrefix;
+        if (attr.IsId) flags |= NodeFlags.AttributeIsId;
+        if (attr.IsIdRef) flags |= NodeFlags.AttributeIsIdRef;
 
         buffer[pos++] = (byte)flags;
 

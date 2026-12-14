@@ -91,8 +91,7 @@ public sealed class IndexConfiguration
     public IndexConfiguration AddNameIndex(string? namespaceName = null)
     {
         // Kept as the string it is. It was made a System.Uri, which normalizes: "http://example.com"
-        // became "http://example.com/", so the index never matched elements in that namespace
-        // (phoenixml#141).
+        // became "http://example.com/", so the index never matched elements in that namespace.
         _indexes.Add(new NameIndexDefinition { NamespaceName = string.IsNullOrEmpty(namespaceName) ? null : namespaceName });
         return this;
     }

@@ -10,6 +10,7 @@ namespace PhoenixmlDb.Core.Tests.Schema;
 /// What <see cref="SchemaCache"/> decides by itself: which request may have a schema, what is
 /// shared, and the limits. The compiler is replaced, so no schema is read or compiled.
 /// </summary>
+[Collection(DeadlineTests.Name)]
 public sealed class SchemaCacheStateTests
 {
     private static readonly Uri Root = new("mem://cache/root");

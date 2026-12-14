@@ -71,8 +71,12 @@ public sealed class XdmAttribute : XdmNode
     /// or by being named <c>xml:id</c>.
     /// </summary>
     /// <remarks>
+    /// Since Core 2.9.0, the parser reads a DTD attribute-list declaration also when the DTD does
+    /// not declare the element (XML 1.0 section 3.3), for this flag and <see cref="IsIdRef"/>.
     /// When <c>true</c>, this attribute's value can be used with the <c>fn:id()</c>
-    /// XPath function to locate the owning element.
+    /// XPath function to locate the owning element. Since Core 2.9.0, <see cref="Serialization.NodeSerializer"/>
+    /// writes this flag and <see cref="Serialization.NodeReader"/> reads it back; a record written by
+    /// an earlier version reads it as <c>false</c>.
     /// </remarks>
     public bool IsId { get; init; }
 
@@ -82,7 +86,9 @@ public sealed class XdmAttribute : XdmNode
     /// </summary>
     /// <remarks>
     /// When <c>true</c>, this attribute's value (which may be space-separated for IDREFS)
-    /// can be matched by the <c>fn:idref()</c> XPath function.
+    /// can be matched by the <c>fn:idref()</c> XPath function. Since Core 2.9.0, this flag is kept
+    /// through <see cref="Serialization.NodeSerializer"/> and <see cref="Serialization.NodeReader"/>,
+    /// as <see cref="IsId"/> is.
     /// </remarks>
     public bool IsIdRef { get; init; }
 
