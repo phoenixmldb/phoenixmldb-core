@@ -185,6 +185,7 @@ public ref struct NodeReader
             Attributes = attributes,
             NamespaceDeclarations = nsDecls,
             Children = children,
+            IsIdContent = flags.HasFlag(NodeFlags.ElementIsIdContent),
             StringValueResolver = _stringValueResolver
         };
     }
@@ -215,7 +216,9 @@ public ref struct NodeReader
             LocalName = localName,
             Prefix = prefix,
             Parent = parent,
-            Value = value
+            Value = value,
+            IsId = flags.HasFlag(NodeFlags.AttributeIsId),
+            IsIdRef = flags.HasFlag(NodeFlags.AttributeIsIdRef)
         };
     }
 

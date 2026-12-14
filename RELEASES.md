@@ -1,5 +1,42 @@
 # Release History
 
+## 2.9.0 (unreleased)
+
+Minor: the public API adds members and removes none. The node record format changes, and records
+written by earlier versions still read. Parse results change for documents with a DTD.
+
+- **Node records keep the ID flags.** `NodeSerializer` writes `XdmAttribute.IsId`,
+  `XdmAttribute.IsIdRef` and `XdmElement.IsIdContent`, and `NodeReader` reads them back. Before,
+  they read back as `false`, so `fn:id`, `fn:idref` and `fn:element-with-id` found nothing in a
+  store that reads nodes from their records, such as a database.
+  - The flags use bits of the flags byte that earlier versions never set: attribute bits 2 and 3,
+    element bit 3. A record has the same length as before, and there is no version byte. Call this
+    node record format revision 2.
+  - A record written by 2.8.1 or earlier reads with the flags `false`. To get the flags for such a
+    document, store it again from its text. A record written by 2.9.0 and read by an earlier
+    version also gives the flags `false`.
+- **`NodeFlags` has three new members**: `AttributeIsId` (bit 2), `AttributeIsIdRef` (bit 3) and
+  `ElementIsIdContent` (bit 3). They have the values of `HasChildren` and `InlineChildren`: a bit
+  means different things in different node kinds. `InlineChildren` was never written; its
+  documentation now says so. It is not obsolete. `ToString()` of a `NodeFlags` value may print an
+  alias name, for example `AttributeIsId` for `HasChildren`.
+- **A DTD attribute-list declaration gives an attribute its type when the DTD does not declare the
+  element.** Before, `XmlDocumentParser` set `IsId` and `IsIdRef` from a DTD only when the DTD also
+  had an `<!ELEMENT>` declaration for the element. XML 1.0 gives the declared type without one. In
+  a document whose DTD has only `<!ATTLIST>` declarations, `ID`, `IDREF` and `IDREFS` attributes
+  are now marked, so `fn:id` and `fn:idref` find them.
+- **The parser reads DTD attribute types through internal members of System.Xml**, as it did
+  before for declared elements. On a .NET version without them, the parser marks no attribute from
+  the attribute-list lookup and writes one warning through `System.Diagnostics.Trace`. The warning
+  starts with `PHOENIXMLDB_DTD_ID_REFLECTION`. A test on each target framework checks the members.
+- **`XmlDocumentParser.DtdAttributeTypesAvailable`** (new, static, read-only) is `true` when the
+  parser found those members. Check it at startup and warn through your own logger: `Trace` output
+  is not seen unless a listener is added.
+- **`DynamicDependency` attributes name those members**, so that trimming keeps them in an app
+  that uses the parser. The trim analysis warnings on that reflection are suppressed, so an app
+  that publishes trimmed with warnings as errors builds. Before, it failed on IL2026, IL2070 and
+  IL2075 from Core.
+
 ## 2.8.1 — 2026-12-09
 
 Patch: the public API does not change.

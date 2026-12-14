@@ -8,7 +8,7 @@ namespace PhoenixmlDb.Core.Tests;
 #pragma warning disable CS0618
 
 /// <summary>
-/// A name index keeps its namespace name exactly as given (phoenixml#141). It was stored as a
+/// A name index keeps its namespace name exactly as given. It was stored as a
 /// <see cref="Uri"/>, which normalizes: <c>http://example.com</c> became <c>http://example.com/</c>,
 /// and an index declared for that namespace never matched its elements, because a namespace name
 /// is compared as a string. Any non-empty string is a namespace name; <c>null</c> and the empty

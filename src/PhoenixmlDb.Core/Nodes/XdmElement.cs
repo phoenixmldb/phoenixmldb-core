@@ -121,6 +121,11 @@ public sealed class XdmElement : XdmNode
     /// <c>fn:id</c> and <c>fn:element-with-id</c> to locate elements whose typed content
     /// matches a candidate ID.
     /// </summary>
+    /// <remarks>
+    /// Since Core 2.9.0, <see cref="Serialization.NodeSerializer"/> writes this flag and
+    /// <see cref="Serialization.NodeReader"/> reads it back; a record written by an earlier version
+    /// reads it as <c>false</c>. <see cref="TypeAnnotation"/> is not written.
+    /// </remarks>
     public bool IsIdContent { get; init; }
 
     public override XdmQName? NodeName => new XdmQName(Namespace, LocalName, Prefix);

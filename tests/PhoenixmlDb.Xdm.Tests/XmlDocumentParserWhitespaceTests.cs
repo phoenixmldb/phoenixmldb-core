@@ -8,7 +8,7 @@ using Xunit;
 namespace PhoenixmlDb.Xdm.Tests;
 
 /// <summary>
-/// phoenixml#130. With preserveWhitespace=false the parser strips a whitespace-only text node only
+/// With preserveWhitespace=false the parser strips a whitespace-only text node only
 /// in element-only content (indentation between elements). It keeps whitespace in mixed content
 /// (an element that also has a non-whitespace text child) and under xml:space="preserve" until an
 /// inner xml:space="default" (XML 1.0 §2.10). XmlReaderSettings.IgnoreWhitespace dropped every
