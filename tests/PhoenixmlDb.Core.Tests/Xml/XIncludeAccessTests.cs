@@ -13,6 +13,7 @@ namespace PhoenixmlDb.Core.Tests.Xml;
 /// What an <c>xi:include</c> may read, and how much. Files are small and harmless, in a new
 /// directory of the test. Remote responses are made by the test: nothing uses a network.
 /// </summary>
+[Collection(DeadlineTests.Name)]
 public sealed class XIncludeAccessTests : IDisposable
 {
     private const string XiNs = "http://www.w3.org/2001/XInclude";
