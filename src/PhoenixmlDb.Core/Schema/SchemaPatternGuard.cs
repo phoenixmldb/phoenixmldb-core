@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -30,8 +31,10 @@ internal static partial class SchemaPatternGuard
 {
     private const BindingFlags AnyInstance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
-    private static readonly Type? FacetsType =
-        typeof(XmlSchemaDatatype).Assembly.GetType("System.Xml.Schema.RestrictionFacets");
+    [DynamicallyAccessedMembers(
+        DynamicallyAccessedMemberTypes.PublicFields |
+        DynamicallyAccessedMemberTypes.NonPublicFields)]
+    private static readonly Type? FacetsType = LoadFacetsType();
     private static readonly FieldInfo? PatternsField = FacetsType?.GetField("Patterns", AnyInstance);
 
     private static readonly ConcurrentDictionary<Type, PropertyInfo[]> SchemaObjectProperties = new();
@@ -62,6 +65,12 @@ internal static partial class SchemaPatternGuard
         return patterns;
     }
 
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(
+        "Trimming",
+        "IL2070:DynamicallyAccessedMembers",
+        Justification = "System.Xml datatype implementations expose the same private fields to " +
+                        "the reflection walk on every supported runtime. The guard tests verify " +
+                        "the reflection shape and fail closed if a runtime changes.")]
     private static int BoundDatatype(object datatype, TimeSpan timeout, HashSet<object> seen,
         Dictionary<Regex, Regex> replacements)
     {
@@ -121,6 +130,12 @@ internal static partial class SchemaPatternGuard
     }
 
     /// <summary>A new list of the same type as <paramref name="list"/>, with the same items.</summary>
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(
+        "Trimming",
+        "IL2072:DynamicallyAccessedMembers",
+        Justification = "The list is a live System.Xml pattern-facet list. Its concrete type " +
+                        "and parameterless constructor are kept by System.Xml; tests verify " +
+                        "that the guarded replacement remains assignable.")]
     private static IList CopyOf(IList list)
     {
         if (list is Array array)
@@ -327,6 +342,12 @@ internal static partial class SchemaPatternGuard
         return @"(?(?=[^\uD800-\uDFFF]*\z)(?:" + pattern + ")|(?:" + rewritten + "))";
     }
 
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(
+        "Trimming",
+        "IL2070:DynamicallyAccessedMembers",
+        Justification = "The walk intentionally discovers every live XmlSchemaObject type " +
+                        "in a host-provided schema. The guard fails closed and schema traversal " +
+                        "tests cover the supported object graph.")]
     private static HashSet<object> Walk(XmlSchemaSet set)
     {
         var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
@@ -383,4 +404,22 @@ internal static partial class SchemaPatternGuard
         || type == typeof(XmlSchemaObjectTable)
         || type == typeof(XmlSchemaObjectCollection)
         || (type.IsArray && typeof(XmlSchemaObject).IsAssignableFrom(type.GetElementType()));
+
+    [DynamicDependency(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.NonPublicFields,
+        "System.Xml.Schema.RestrictionFacets", "System.Private.Xml")]
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(
+        "Trimming",
+        "IL2026:RequiresUnreferencedCode",
+        Justification = "The sole string type name is paired with a DynamicDependency that " +
+                        "preserves every RestrictionFacets field used by this adapter.")]
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(
+        "Trimming",
+        "IL2073:DynamicallyAccessedMembers",
+        Justification = "The DynamicDependency on this method preserves every " +
+                        "RestrictionFacets field returned by the named type.")]
+    [return: DynamicallyAccessedMembers(
+        DynamicallyAccessedMemberTypes.PublicFields |
+        DynamicallyAccessedMemberTypes.NonPublicFields)]
+    private static Type? LoadFacetsType() =>
+        typeof(XmlSchemaDatatype).Assembly.GetType("System.Xml.Schema.RestrictionFacets");
 }
