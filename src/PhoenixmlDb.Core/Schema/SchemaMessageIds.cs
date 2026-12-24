@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Xml.Schema;
 
@@ -112,6 +113,20 @@ internal static class SchemaMessageIds
         }
     }
 
+    [DynamicDependency(
+        DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.NonPublicProperties,
+        "System.SR",
+        "System.Private.Xml")]
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(
+        "Trimming",
+        "IL2026:RequiresUnreferencedCode",
+        Justification = "The single string type name is paired with a DynamicDependency that " +
+                        "preserves the System.SR properties read below.")]
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(
+        "Trimming",
+        "IL2075:DynamicallyAccessedMembers",
+        Justification = "LoadIds preserves every public and non-public System.SR property, " +
+                        "then verifies each property's shape before using it.")]
     private static Dictionary<string, string> LoadIds()
     {
         var ids = new Dictionary<string, string>(StringComparer.Ordinal);
